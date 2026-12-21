@@ -90,20 +90,41 @@ meeting words [--forget Alori]              list (or forget) learned words
 meeting list | open [MEETING] | doctor
 ```
 
-`MEETING` is a folder, part of its name, or `latest`. Options: `--model sonnet|opus` for Claude,
-`MEETING_DIR` to keep meetings somewhere other than `~/Meetings`,
-`MEETING_SPEAKER_THRESHOLD` (default 0.6; lower splits voices more eagerly).
+`MEETING` is a folder, part of its name, or `latest`. Use `--model sonnet|opus` to pick the Claude model.
+
+## Settings
+
+Put settings in `~/Library/Application Support/meeting-recorder/config.json`, or set them as
+`MEETING_<NAME>` environment variables, which win over the file:
+
+```json
+{ "claude_model": "sonnet", "speaker_threshold": 0.6 }
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `transcriber` | `parakeet` | speech to text |
+| `diarizer` | `sherpa` | telling voices apart |
+| `ai` | `claude-cli` | writes notes, answers questions |
+| `claude_model` | your Claude Code default | e.g. `sonnet`, `opus` |
+| `speaker_threshold` | `0.6` | lower splits voices more eagerly |
+| `parakeet_dir` | in the models folder | use a Parakeet copy you already have |
+
+`MEETING_DIR` keeps meetings somewhere other than `~/Meetings`.
 
 ## How it works
 
 | Piece | What it does |
 | --- | --- |
 | `capture/meetcap.swift` | ScreenCaptureKit system audio + echo-cancelled mic (AVAudioEngine voice processing) as two time-aligned tracks, screen snapshots when the picture settles on something new, optional HEVC screen video, live levels on stdout. |
-| `src/meeting/speech.py` | Parakeet TDT 0.6B v2, NVIDIA's English-only model (int8 ONNX, ~620 MB, downloaded once) with Silero VAD; sherpa-onnx speaker separation. |
+| `src/meeting/engines/` | The swappable parts, each behind a small interface: `parakeet.py` (Parakeet TDT 0.6B v2, NVIDIA's English-only model, int8 ONNX, ~620 MB, downloaded once, with Silero VAD), `sherpa.py` (speaker separation), `claude_cli.py` (`claude -p` on your subscription). Adding another means one file plus a line in `engines/__init__.py`. |
+| `src/meeting/speech.py` | Splits a track into speaker turns and transcribes each turn. |
 | `src/meeting/pipeline.py` | Mic = "Me", call = everyone else separated by voice; drops any echoed lines echo cancellation missed; applies learned words; writes the transcript. |
-| `src/meeting/words.py` | Learned words (`~/Library/Application Support/meeting-recorder/words.json`): applied to every new transcript, sent to Claude as correct spellings. |
-| `src/meeting/summary.py` | `claude -p` with a notes template; reads screenshots and marked moments; Q&A. |
-| `app/` | SwiftUI menu bar app and meetings window. |
+| `src/meeting/words.py` | Learned words (`words.json` next to `config.json`): applied to every new transcript, sent to Claude as correct spellings. |
+| `src/meeting/summary.py` | The notes template and Q&A prompts; adds screenshots and marked moments. |
+| `src/meeting/events.py` | The messages between the capture helper, the engine and the app, defined once (mirrored in `app/Model/EngineEvents.swift`). |
+| `app/` | SwiftUI menu bar app: `Model/` (running the engine, the meeting library), `MenuBar/`, `Viewer/` (one file per screen). |
+| `tests/` | `uv run pytest`: the pipeline, notes, learned words and messages, run with stand-in engines (no models, no Claude). |
 
 Your mic is recorded through Apple's voice processing (the echo cancellation FaceTime uses), so
 the call playing through your speakers is taken out of your track: no headphones needed. If that

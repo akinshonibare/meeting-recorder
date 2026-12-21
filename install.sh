@@ -32,7 +32,9 @@ for px in 16 32 128 256 512; do
   sips -z $((px * 2)) $((px * 2)) build/icon-1024.png --out $ICONSET/icon_${px}x${px}@2x.png >/dev/null
 done
 iconutil -c icns $ICONSET -o "$APP/Contents/Resources/AppIcon.icns"
-swiftc -parse-as-library -swift-version 5 -enable-bare-slash-regex -O app/*.swift -o "$APP/Contents/MacOS/MeetingRecorder"
+# Every Swift file under app/ except the icon script, which runs on its own.
+APP_SOURCES=(${(f)"$(find app -name '*.swift' -not -path 'app/icon/*' | sort)"})
+swiftc -parse-as-library -swift-version 5 -enable-bare-slash-regex -O $APP_SOURCES -o "$APP/Contents/MacOS/MeetingRecorder"
 codesign --force --sign - "$APP" >/dev/null
 
 DEST="$HOME/Applications/Meeting Recorder.app"

@@ -53,6 +53,7 @@ final class Engine {
     private var process: Process?
     private var pending = ""
     private var savedIn: URL?
+    private var failure: (permission: Bool, message: String)?
     private var lastLines: [String] = []
     private var ticker: Timer?
 
@@ -175,6 +176,7 @@ final class Engine {
         }
 
         savedIn = nil
+        failure = nil
         lastLines = []
         pending = ""
         do {
@@ -202,23 +204,8 @@ final class Engine {
                 .trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
 
-            if line.hasPrefix("@level ") {
-                let v = line.split(separator: " ").dropFirst().compactMap { Float($0) }
-                if v.count == 2 {
-                    micLevels.removeFirst(); micLevels.append(v[0])
-                    callLevels.removeFirst(); callLevels.append(v[1])
-                }
-            } else if line.hasPrefix("@recording ") {
-                folder = URL(fileURLWithPath: String(line.dropFirst("@recording ".count)))
-                phase = .recording(since: Date())
-                startTicker()
-            } else if line.hasPrefix("@shot "), let folder {
-                shots += 1
-                latestShot = folder.appendingPathComponent("shots").appendingPathComponent(String(line.dropFirst(6)))
-            } else if line.hasPrefix("Saved in: ") {
-                savedIn = URL(fileURLWithPath: String(line.dropFirst("Saved in: ".count)))
-            } else if line.hasPrefix("• ") {
-                progress(String(line.dropFirst(2)))
+            if let event = EngineEvent.parse(line) {
+                handle(event)
             } else if !line.hasPrefix("@") {
                 lastLines.append(line)
                 if lastLines.count > 6 { lastLines.removeFirst() }
@@ -226,17 +213,28 @@ final class Engine {
         }
     }
 
-    private func progress(_ s: String) {
-        if isRecording { stopTicker(); phase = .processing }
-        if s.hasPrefix("saving compressed") || s.hasPrefix("stopped") { step = .audio; stepDetail = "" }
-        else if s.hasPrefix("separating speakers") {
-            step = .voices
-            stepDetail = s.split(separator: " ").last.map(String.init) ?? ""
+    private func handle(_ event: EngineEvent) {
+        switch event {
+        case .recording(let dir):
+            folder = dir
+            phase = .recording(since: Date())
+            startTicker()
+        case .level(let mic, let call):
+            micLevels.removeFirst(); micLevels.append(mic)
+            callLevels.removeFirst(); callLevels.append(call)
+        case .shot(let file):
+            guard let folder else { return }
+            shots += 1
+            latestShot = folder.appendingPathComponent("shots").appendingPathComponent(file)
+        case .step(let s, let detail):
+            if isRecording { stopTicker(); phase = .processing }
+            step = s
+            stepDetail = detail
+        case .saved(let dir):
+            savedIn = dir
+        case .error(let permission, let message):
+            failure = (permission, message)
         }
-        else if s.hasPrefix("transcribing") || s.hasPrefix("removed") { step = .words; stepDetail = "" }
-        else if s.hasPrefix("transcript done") { step = .notes; stepDetail = "" }
-        else if s.hasPrefix("summarizing") || s.hasPrefix("asking") { step = .notes; stepDetail = "" }
-        else if s.hasPrefix("importing") { step = .audio; stepDetail = "" }
     }
 
     private func ended(_ status: Int32) {
@@ -249,8 +247,9 @@ final class Engine {
             title = ""
             onFinished?(savedIn)
         } else {
-            let msg = lastLines.filter { !$0.hasPrefix("Traceback") }.suffix(3).joined(separator: "\n")
-            if msg.contains("TCC") || msg.lowercased().contains("permission") || msg.contains("declined") {
+            let msg = failure?.message
+                ?? lastLines.filter { !$0.hasPrefix("Traceback") }.suffix(3).joined(separator: "\n")
+            if failure?.permission == true {
                 needsPermission = true
                 phase = .failed("Meeting Recorder isn't allowed to record yet. Turn it on under Screen & System Audio Recording (and Microphone), then try again.")
             } else {

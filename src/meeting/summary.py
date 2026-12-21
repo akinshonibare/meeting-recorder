@@ -1,15 +1,16 @@
-"""Summaries and questions through the `claude` CLI, which runs on your Claude subscription (no API
-key, no API credits). Claude gets the transcript text and, when there are any, the screen snapshots;
+"""Notes and answers about a meeting: the prompts, and what the AI is given.
+
+Which AI writes them is the `ai` setting (see engines/); by default the `claude` command on your
+Claude subscription. It gets the transcript text and, when there are any, the screen snapshots;
 the audio never leaves the Mac."""
 
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import subprocess
 import time
 from pathlib import Path
+
+from . import engines
 
 SYSTEM_PROMPT = """You turn meeting transcripts into notes. Reply with Markdown only: no preamble, no closing remarks.
 
@@ -61,16 +62,23 @@ def spelling_hint() -> str:
     )
 
 
-def claude_bin() -> str | None:
-    return shutil.which("claude") or next(
-        (p for p in (Path.home() / ".local/bin/claude", Path("/opt/homebrew/bin/claude")) if p.exists()), None
-    )
+def _writer() -> engines.NotesWriter:
+    w = engines.notes_writer()
+    problem = w.problem()
+    if problem:
+        raise SystemExit(problem)
+    return w
+
+
+def _complete(w: engines.NotesWriter, **kw) -> str:
+    try:
+        return w.complete(**kw)
+    except engines.EngineError as e:
+        raise SystemExit(str(e)) from None
 
 
 def summarize(d: Path, meta: dict, *, model: str | None = None, extra: str | None = None) -> Path:
-    claude = claude_bin()
-    if not claude:
-        raise SystemExit("The `claude` command wasn't found. Install Claude Code, then run `meeting summarize` again.")
+    w = _writer()
     transcript = (d / "transcript.md").read_text()
 
     from .pipeline import stamp
@@ -102,16 +110,12 @@ def summarize(d: Path, meta: dict, *, model: str | None = None, extra: str | Non
         system += (
             "\n\nScreenshots were taken whenever the screen changed during the meeting. They are files in this "
             "folder; the number in each name is the second it was taken. Open the ones likely to matter "
-            "(shared slides, documents, dashboards) with the Read tool and use what they show: figures, titles, "
+            "(shared slides, documents, dashboards) and use what they show: figures, titles, "
             "names. Skip ones that show unrelated apps. Screenshots: " + ", ".join(shots)
         )
 
-    r = run_claude(claude, system, "Write the notes for this meeting transcript.", transcript, d,
-                   model=model, read_files=bool(shots))
-    if r.returncode != 0 or not r.stdout.strip():
-        raise SystemExit(f"claude failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:800]}")
-
-    notes = r.stdout.strip()
+    notes = _complete(w, system=system, prompt="Write the notes for this meeting transcript.",
+                      context=transcript, folder=d, files=shots, model=model)
     if notes.startswith("```"):
         notes = notes.strip("`").removeprefix("markdown").strip()
     out = d / "summary.md"
@@ -128,21 +132,6 @@ def pick_shots(d: Path, limit: int = 16) -> list[str]:
     return [f"shots/{p.name}" for p in shots]
 
 
-def run_claude(claude, system: str, prompt: str, stdin: str, cwd: Path, *, model=None, read_files=False):
-    # --tools and --allowedTools take a list, so a plain next argument would be read as another
-    # tool name. Use the --flag=value form and end the options with "--" before the prompt.
-    cmd = [str(claude), "-p", "--no-session-persistence", "--system-prompt", system]
-    if read_files:
-        cmd += ["--tools=Read", "--allowedTools=Read"]
-    else:
-        cmd += ["--tools="]
-    model = model or os.environ.get("MEETING_CLAUDE_MODEL")
-    if model:
-        cmd += [f"--model={model}"]
-    cmd += ["--", prompt]
-    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=cwd)
-
-
 ASK_PROMPT = """You answer questions about one meeting, using its transcript (and its notes, when there are any).
 The transcript comes from on-device speech recognition and speaker separation: words can be misheard and
 speaker labels can be off at turn boundaries. "Me" is the person asking.
@@ -153,9 +142,7 @@ If the meeting doesn't answer the question, say so plainly; never guess past wha
 
 
 def ask(d: Path, meta: dict, question: str, *, model: str | None = None) -> str:
-    claude = claude_bin()
-    if not claude:
-        raise SystemExit("The `claude` command wasn't found.")
+    w = _writer()
     context = (d / "transcript.md").read_text()
     if (d / "summary.md").exists():
         context = "NOTES\n\n" + (d / "summary.md").read_text() + "\n\nTRANSCRIPT\n\n" + context
@@ -163,10 +150,7 @@ def ask(d: Path, meta: dict, question: str, *, model: str | None = None) -> str:
     system = ASK_PROMPT.format(shots=(
         "Screenshots of the screen during the meeting are in this folder (the number is the second it was "
         "taken); read any that would help answer: " + ", ".join(shots)) if shots else "") + spelling_hint()
-    r = run_claude(claude, system, question, context, d, model=model, read_files=bool(shots))
-    if r.returncode != 0 or not r.stdout.strip():
-        raise SystemExit(f"claude failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:800]}")
-    answer = r.stdout.strip()
+    answer = _complete(w, system=system, prompt=question, context=context, folder=d, files=shots, model=model)
 
     log = d / "questions.json"
     history = json.loads(log.read_text()) if log.exists() else []

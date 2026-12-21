@@ -11,7 +11,8 @@
 //   meetcap --check        checks Screen & System Audio Recording permission
 //
 // stdout, one line each:  "recording" once started · "level <mic> <system>" four times a
-// second (0–1) · "shot <file>" when a snapshot is saved.
+// second (0–1) · "shot <file>" when a snapshot is saved. The engine parses these in
+// src/meeting/events.py: change both together.
 //
 // Both audio tracks share one timeline (host clock at start) and gaps are filled with
 // silence, so second N in one file is second N in the other.

@@ -15,7 +15,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import paths, pipeline
+from . import events, paths, pipeline
+from .events import AUDIO, NOTES
 from .pipeline import read_meta, say, stamp, write_meta
 
 PIDFILE = paths.MEETINGS_DIR / ".recording.json"
@@ -77,17 +78,17 @@ def finish(d: Path, *, summarize: bool, model: str | None = None, extra: str | N
     """Transcribe, then summarize, then name the folder after the meeting."""
     pipeline.process(d, **process_kw)
     if not summarize:
-        say(f"Saved in: {d}")
+        events.saved(d)
         return d
     from . import summary
 
     meta = read_meta(d)
-    say("• summarizing with Claude")
+    events.step(NOTES, "writing the notes")
     try:
         out = summary.summarize(d, meta, model=model, extra=extra)
     except SystemExit as e:
         say(f"! Summary failed: {e}\nThe transcript is saved; retry with: meeting summarize \"{d.name}\"")
-        say(f"Saved in: {d}")
+        events.saved(d)
         return d
 
     if not meta.get("title"):
@@ -100,7 +101,7 @@ def finish(d: Path, *, summarize: bool, model: str | None = None, extra: str | N
                 d = d.rename(target)
     print()
     print((d / "summary.md").read_text())
-    say(f"Saved in: {d}")
+    events.saved(d)
     return d
 
 
@@ -130,27 +131,31 @@ def cmd_record(a) -> None:
     if a.video:
         cmd.append("--video")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-    first = proc.stdout.readline().strip()
-    if first != "recording":
+    first = events.parse_capture(proc.stdout.readline())
+    if not first or first[0] != "recording":
         proc.wait()
-        err = proc.stderr.read().strip()
+        err = proc.stderr.read().strip() or "Recording didn't start."
         shutil.rmtree(d, ignore_errors=True)
-        raise SystemExit(err or "Recording didn't start.")
+        denied = any(k in err.lower() for k in ("tcc", "declined", "permission", "not authorized"))
+        events.error("permission" if denied else "failed", err)
+        raise SystemExit(err)
 
     # meetcap keeps talking on stdout: sound levels and snapshots. Keep the latest.
     live = {"mic": 0.0, "call": 0.0, "shots": 0}
 
     def listen():
         for line in proc.stdout:
-            parts = line.split()
-            if parts[:1] == ["level"] and len(parts) == 3:
-                live["mic"], live["call"] = float(parts[1]), float(parts[2])
-            elif parts[:1] == ["shot"]:
+            msg = events.parse_capture(line)
+            if not msg:
+                continue
+            kind, args = msg
+            if kind == "level":
+                live["mic"], live["call"] = float(args[0]), float(args[1])
+            elif kind == "shot":
                 live["shots"] += 1
-                if app_mode:
-                    print(f"@shot {parts[1]}", file=sys.stderr, flush=True)
+                events.shot(args[0])
 
-    app_mode = os.environ.get("MEETING_APP") == "1"
+    app_mode = events.app_mode()
     threading.Thread(target=listen, daemon=True).start()
 
     # A process started in the background (by the menu bar app, or `&`) inherits SIGINT as
@@ -164,12 +169,11 @@ def cmd_record(a) -> None:
     PIDFILE.write_text(json.dumps({"pid": os.getpid(), "dir": str(d)}))
     started = time.time()
     where = "in the room" if a.room else "you + the call"
-    if app_mode:
-        print(f"@recording {d}", file=sys.stderr, flush=True)
+    events.recording(d)
     try:
         while proc.poll() is None:
             if app_mode:
-                print(f"@level {live['mic']:.3f} {live['call']:.3f}", file=sys.stderr, flush=True)
+                events.level(live["mic"], live["call"])
                 time.sleep(0.25)
             else:
                 shots = f"  {live['shots']} screens" if live["shots"] else ""
@@ -187,7 +191,9 @@ def cmd_record(a) -> None:
             except subprocess.TimeoutExpired:
                 proc.terminate()
         PIDFILE.unlink(missing_ok=True)
-    say(f"\n• stopped after {stamp(time.time() - started)}")
+    if not app_mode:
+        say("")
+    events.step(AUDIO, f"stopped after {stamp(time.time() - started)}")
     if proc.returncode not in (0, None):
         say((proc.stderr.read() or "").strip())
 
@@ -220,7 +226,7 @@ def cmd_import(a) -> None:
     meta.update(imported=str(src), room=True, speakers=a.speakers,
                 started_at=datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds"))
     write_meta(d, meta)
-    say(f"• importing {src.name}")
+    events.step(AUDIO, f"importing {src.name}")
     pipeline.ffmpeg("-i", str(src), "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k", str(d / "audio.m4a"))
     finish(d, summarize=not a.no_summary, model=a.model, extra=a.prompt)
 
@@ -238,10 +244,10 @@ def cmd_summarize(a) -> None:
     d = find(a.meeting)
     if not (d / "transcript.md").exists():
         raise SystemExit("No transcript yet. Run `meeting process` first.")
-    say("• summarizing with Claude")
+    events.step(NOTES, "writing the notes")
     out = summary.summarize(d, read_meta(d), model=a.model, extra=a.prompt)
     print(out.read_text())
-    say(f"Saved in: {d}")
+    events.saved(d)
 
 
 def cmd_rename_speaker(a) -> None:
@@ -318,7 +324,7 @@ def cmd_open(a) -> None:
 
 
 def cmd_doctor(a) -> None:
-    from . import speech, summary
+    from . import engines
 
     ok = True
 
@@ -334,13 +340,10 @@ def cmd_doctor(a) -> None:
         r = subprocess.run([str(mc), "--check"], capture_output=True, text=True)
         line(r.returncode == 0, "permission to record system audio",
              "System Settings > Privacy & Security > Screen & System Audio Recording: allow your terminal app")
-    pk = paths.parakeet_dir()
-    ready = (pk / "encoder-model.int8.onnx").exists()
-    line(True, f"Parakeet v2 (English): {'ready' if ready else 'will download on first use (~620 MB)'}")
-    seg = paths.MODELS_DIR / speech.SEG_DIR / "model.onnx"
-    emb = paths.MODELS_DIR / speech.EMB_FILE
-    line(True, f"speaker models: {'ready' if seg.exists() and emb.exists() else 'will download on first use (~47 MB)'}")
-    line(bool(summary.claude_bin()), f"claude CLI {summary.claude_bin() or ''}", "install Claude Code")
+    for e in (engines.transcriber(), engines.diarizer()):
+        line(True, e.status())
+    ai = engines.notes_writer()
+    line(ai.problem() is None, f"notes by {ai.name}", ai.problem() or "")
     print(f"  meetings folder: {paths.MEETINGS_DIR}")
     sys.exit(0 if ok else 1)
 
@@ -428,4 +431,9 @@ def main(argv=None) -> None:
     sub.add_parser("doctor", help="check that everything is set up").set_defaults(fn=cmd_doctor)
 
     a = p.parse_args(argv)
-    a.fn(a)
+    try:
+        a.fn(a)
+    except SystemExit as e:
+        if isinstance(e.code, str):  # a message for the person, not an exit status
+            events.error("failed", e.code)
+        raise

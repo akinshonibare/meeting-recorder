@@ -11,20 +11,20 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import asdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from . import speech
+from . import events, speech
+from .events import AUDIO, VOICES, WORDS
 from .speech import Segment
 
 FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 
 
 def say(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
+    events.human(msg)
 
 
 def ffmpeg(*args: str) -> None:
@@ -150,7 +150,7 @@ def process(d: Path, *, room: bool | None = None, speakers: int | None = None, s
 
     raw_cafs = [p for p in (d / "mic.caf", d / "system.caf") if p.exists()]
     if raw_cafs:
-        say("• saving compressed audio")
+        events.step(AUDIO, "saving compressed audio")
         for p in raw_cafs:
             ffmpeg("-i", str(p), "-ac", "1", "-c:a", "aac", "-b:a", "48k", str(p.with_suffix(".m4a")))
         if len(raw_cafs) == 2:
@@ -164,9 +164,11 @@ def process(d: Path, *, room: bool | None = None, speakers: int | None = None, s
 
     def progress(label):
         def cb(done, total):
-            print(f"\r• separating speakers ({label}) {100 * done // max(total, 1)}%", end="", file=sys.stderr, flush=True)
-            if done >= total:
-                print(file=sys.stderr)
+            pct = 100 * done // max(total, 1)
+            if events.app_mode():
+                events.update(VOICES, f"{pct}%")
+            else:  # one line that updates in place
+                events.human(f"\r• separating speakers ({label}) {pct}%", end="\n" if done >= total else "")
         return cb
 
     # 2. Words and who said them.
@@ -193,7 +195,7 @@ def process(d: Path, *, room: bool | None = None, speakers: int | None = None, s
                 say(f"• speaker separation failed ({e}); transcribing {name} without it")
                 named = [Segment(s, e, t, "Them") for s, e, t in speech.transcribe(x)]
         else:
-            say(f"• transcribing ({name})")
+            events.step(WORDS, f"transcribing ({name})")
             label = "Me" if name == "mic" else "Them"
             named = [Segment(s, e, t, label) for s, e, t in speech.transcribe(x)]
         if name == "mic" and not room:
