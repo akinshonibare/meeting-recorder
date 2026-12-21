@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import Observation
 
@@ -141,6 +142,22 @@ final class Engine {
     }
 
     func startRecording() {
+        // Ask macOS for the two permissions from the app itself, so the prompts appear and belong to
+        // Meeting Recorder (the capture helper runs under it, two processes down).
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()  // shows the prompt the first time; returns at once
+            if !CGPreflightScreenCaptureAccess() {
+                needsPermission = true
+                phase = .failed("Meeting Recorder isn't allowed to record yet. Allow it when macOS asks (or under Screen & System Audio Recording), then try again.")
+                return
+            }
+        }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                DispatchQueue.main.async { self?.startRecording() }
+            }
+            return
+        }
         var args = ["record"]
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty { args.append(t) }

@@ -51,6 +51,38 @@ from pathlib import Path
 AUDIO, VOICES, WORDS, NOTES = "audio", "voices", "words", "notes"
 
 
+class _Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+            st.flush()
+        return len(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+def keep_log(path: Path, what: str) -> None:
+    """Also write everything printed to stderr to `path` (one run's worth; @level lines left out)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "w")
+    f.write(f"meeting {what}\n")
+
+    class NoLevels:
+        def write(self, s):
+            if not s.startswith("@level"):
+                f.write(s)
+
+        def flush(self):
+            f.flush()
+
+    sys.stderr = _Tee(sys.__stderr__, NoLevels())
+
+
 def app_mode() -> bool:
     return os.environ.get("MEETING_APP") == "1"
 

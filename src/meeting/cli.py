@@ -513,6 +513,8 @@ def main(argv=None) -> None:
     sub.add_parser("doctor", help="check that everything is set up").set_defaults(fn=cmd_doctor)
 
     a = p.parse_args(argv)
+    if events.app_mode():  # keep what the app saw, for troubleshooting
+        events.keep_log(paths.DATA_DIR / "last-run.log", " ".join(sys.argv[1:2]))
     try:
         a.fn(a)
     except SystemExit as e:

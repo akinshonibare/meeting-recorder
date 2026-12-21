@@ -90,7 +90,9 @@ SCREEN_PROMPT = (
     "task or form Me is dealing with there (a coding problem, a question in a chat or document, an "
     "intake form…); if there are several, the one the conversation is about, else the most prominent. "
     "Start with one line: **On screen:** what is being asked, in a few words. Then answer it as above. "
-    "If the screen shows nothing to answer, say so in one line and stop there."
+    "Answer only what is on the screen: questions spoken on the call are answered separately, so never "
+    "fall back to one of those. If the screen shows nothing to answer, write only the line "
+    "**On screen:** nothing to answer (and what it shows, in a few words), and nothing after it."
 )
 
 QUESTION_START = re.compile(
