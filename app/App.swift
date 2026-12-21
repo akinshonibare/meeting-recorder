@@ -53,14 +53,25 @@ struct StatusLabel: View {
     var body: some View {
         switch engine.phase {
         case .recording:
-            HStack(spacing: 3) {
-                Image(systemName: "record.circle.fill")
-                Text(clock(engine.elapsed)).monospacedDigit()
-            }
+            Image(nsImage: recordingBadge(clock(engine.elapsed)))
         case .starting, .processing:
             Image(systemName: "waveform.badge.ellipsis")
         default:
             Image(systemName: "person.2.wave.2")
         }
     }
+}
+
+/// The menu bar places a label's icon and its text separately, which leaves the dot sitting
+/// lower than the time. Drawing both as one picture keeps the dot on the text's line.
+@MainActor
+func recordingBadge(_ time: String) -> NSImage {
+    let size = NSFont.menuBarFont(ofSize: 0).pointSize
+    let renderer = ImageRenderer(content:
+        Text("\(Image(systemName: "record.circle.fill")) \(time)")
+            .font(.system(size: size).monospacedDigit()))
+    renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+    let image = renderer.nsImage ?? NSImage()
+    image.isTemplate = true  // takes the menu bar's colour, light or dark
+    return image
 }
