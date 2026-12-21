@@ -1,0 +1,20 @@
+[project]
+name = "meeting"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "akinshonibare", email = "akinkunmishonibare@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "onnx-asr[cpu,hub]>=0.13.0",
+    "sherpa-onnx>=2.0.4",
+]
+
+[project.scripts]
+meeting = "meeting:main"
+
+[build-system]
+requires = ["uv_build>=0.9.1,<0.10.0"]
+build-backend = "uv_build"

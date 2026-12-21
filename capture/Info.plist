@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>local.meeting-recorder.meetcap</string>
+  <key>CFBundleName</key><string>meetcap</string>
+  <key>NSMicrophoneUsageDescription</key><string>Records your side of the meeting.</string>
+</dict>
+</plist>
