@@ -52,7 +52,7 @@ def test_auto_answers_a_question_from_the_call_with_notes_and_brief(tmp_path, mo
 
     got = out()
     assert got[0] == {"kind": "question", "id": 1, "trigger": "auto",
-                      "question": "Thanks for taking the call. So what are your hours on Saturdays?",
+                      "question": "So what are your hours on Saturdays?",
                       "shot": None, "parent": None}
     assert "".join(e["text"] for e in got if e["kind"] == "delta") == "Saturdays we're open 9 to 1."
     assert got[-1] == {"kind": "done", "id": 1}
@@ -70,7 +70,7 @@ def test_skip_sends_no_text_and_isnt_kept(tmp_path, monkeypatch, capsys):
     out = collect(monkeypatch, capsys)
     engines.use(ai=FakeWriter("SKIP"))
     helper = assist.Assistant(tmp_path, notes=tmp_path)
-    run(helper, Line("Them", 0, 2, "How was your weekend?"))
+    run(helper, Line("Them", 0, 2, "Should we take a five minute break?"))
     assert [e["kind"] for e in out()] == ["question", "skip"]
     assert json.loads((tmp_path / "assist.json").read_text() if (tmp_path / "assist.json").exists() else "[]") == []
 
@@ -154,3 +154,35 @@ def test_nothing_is_spent_on_screens_or_expansions_that_have_nothing_to_do_with_
                      ("question", "ask"), ("question", "expand"), ("notice", "Already expanded.")]
     assert len(w.calls) == 3
     assert "SKIP" in w.calls[0]["system"] and "SKIP" in w.calls[2]["system"]  # screen and expand may skip
+
+
+def test_each_question_is_judged_once_and_small_talk_costs_nothing(tmp_path, monkeypatch, capsys):
+    out = collect(monkeypatch, capsys)
+    w = FakeWriter("SKIP")
+    engines.use(ai=w)
+    helper = assist.Assistant(tmp_path, notes=tmp_path)
+    for l in (Line("Them", 0, 2, "Hi everyone, how was your weekend?"),  # small talk: no call
+              Line("Them", 2.5, 4, "Pretty good, thanks."),
+              Line("Them", 6, 8, "Daniel, can you send the timeline by Wednesday?"),
+              Line("Them", 8.3, 9, "Yes."),  # answers that follow don't ask again
+              Line("Them", 9.2, 11, "I'll send it Wednesday morning.")):
+        helper.on_line(l)
+        time.sleep(0.1)
+    run(helper)
+    assert [e["question"] for e in out() if e["kind"] == "question"] == [
+        "Daniel, can you send the timeline by Wednesday?"]
+    assert len(w.calls) == 1
+
+
+def test_answer_key_finds_the_question_behind_my_own_talking(tmp_path, monkeypatch, capsys):
+    out = collect(monkeypatch, capsys)
+    engines.use(ai=FakeWriter("**Token bucket.**"))
+    helper = assist.Assistant(tmp_path, notes=tmp_path, auto=False)
+    helper.on_line(Line("Them", 40, 42, "And a question for you."))
+    helper.on_line(Line("Them", 42.2, 45, "How would you design a rate limiter?"))
+    helper.on_line(Line("Them", 46, 48, "Take your time."))
+    for i in range(12):
+        helper.on_line(Line("Me", 50 + i * 3, 52 + i * 3, "So I think the first thing is this part"))
+    helper.command({"cmd": "answer"})
+    run(helper)
+    assert [e["question"] for e in out() if e["kind"] == "question"] == ["How would you design a rate limiter?"]

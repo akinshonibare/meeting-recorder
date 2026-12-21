@@ -87,7 +87,8 @@ struct MeetingDetail: View {
             SummaryTab(summary: $summary, meeting: meeting, engine: engine, hasTranscript: !lines.isEmpty)
         case .transcript:
             TranscriptTab(lines: lines, speakers: speakers, shots: shots, marks: marks, player: player,
-                          filter: $transcriptFilter, openShot: { lightbox = $0 }, fixWord: { startFix($0) })
+                          filter: $transcriptFilter, openShot: { lightbox = $0 }, fixWord: { startFix($0) },
+                          recording: meeting.isRecording)
         case .screens:
             ScreensTab(shots: shots, lines: lines) { lightbox = $0 }
         case .ask:

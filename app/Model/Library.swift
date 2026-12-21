@@ -11,6 +11,8 @@ struct Meeting: Identifiable, Hashable {
     var hasTranscript: Bool
     var shotCount: Int
     var hasVideo: Bool
+    /// Still being recorded: the raw track is there and hasn't been turned into audio.m4a yet.
+    var isRecording = false
 
     var folder: URL { id }
     var metaURL: URL { id.appendingPathComponent("meta.json") }
@@ -43,6 +45,13 @@ struct Meeting: Identifiable, Hashable {
         meta["title"] = title
         if let out = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
             try? out.write(to: metaURL)
+        }
+        // The notes and transcript start with "# <title>": keep them in step, so copies carry the new name.
+        for (url, suffix) in [(summaryURL, ""), (id.appendingPathComponent("transcript.md"), " (transcript)")] {
+            guard var lines = (try? String(contentsOf: url, encoding: .utf8))?.components(separatedBy: "\n"),
+                  lines.first?.hasPrefix("# ") == true else { continue }
+            lines[0] = "# \(title)\(suffix)"
+            try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -99,7 +108,8 @@ final class Library {
                 hasSummary: fm.fileExists(atPath: dir.appendingPathComponent("summary.md").path),
                 hasTranscript: fm.fileExists(atPath: dir.appendingPathComponent("transcript.json").path),
                 shotCount: shots,
-                hasVideo: fm.fileExists(atPath: dir.appendingPathComponent("screen.mov").path)
+                hasVideo: fm.fileExists(atPath: dir.appendingPathComponent("screen.mov").path),
+                isRecording: fm.fileExists(atPath: dir.appendingPathComponent("system.caf").path)
             )
         }
         .sorted { ($0.started ?? .distantPast) > ($1.started ?? .distantPast) }

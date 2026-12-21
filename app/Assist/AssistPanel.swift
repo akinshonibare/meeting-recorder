@@ -242,7 +242,7 @@ struct AssistView: View {
                 Label(n, systemImage: "info.circle").font(.caption).foregroundStyle(.orange)
             }
             if let c = assist.caption {
-                (Text(c.speaker == "Me" ? "You: " : "\(c.speaker): ").bold() + Text(c.text))
+                Text("\(Text(c.speaker == "Me" ? "You: " : "\(c.speaker): ").bold())\(c.text)")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(c.final ? 0.7 : 1)

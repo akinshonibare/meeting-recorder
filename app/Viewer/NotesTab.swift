@@ -14,7 +14,7 @@ struct SummaryTab: View {
             ContentUnavailableView {
                 Label("No notes yet", systemImage: "sparkles")
             } description: {
-                Text(hasTranscript ? "The transcript is ready." : "This meeting is still being processed.")
+                Text(hasTranscript ? "The transcript is ready." : meeting.isRecording ? "Notes are written when the recording stops." : "This meeting is still being processed.")
             } actions: {
                 if hasTranscript {
                     Button("Write notes with Claude") { engine.resummarize(meeting.folder) }

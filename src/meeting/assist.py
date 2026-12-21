@@ -113,10 +113,17 @@ QUESTION_START = re.compile(
 FILLER = re.compile(r"^(right|you know|okay|ok|yeah|yes|no|really|isn't it|don't you think|how are you)\W*$", re.I)
 
 
+# Small talk nobody needs help answering: dropped without asking the AI.
+SMALL_TALK = re.compile(
+    r"\b(how (was|were) (your|the) (weekend|week|day|holiday|holidays|trip|break|morning)|how are you|"
+    r"how('s| is) it going|how have you been|how('s| is) (your|the) (day|week|weekend) (been|going)|"
+    r"what('s| is) up|you know what i mean|can you (hear|see) me|am i (on )?mute|is my (audio|screen))\b", re.I)
+
+
 def looks_like_question(text: str) -> bool:
     """A cheap first look: could this be worth asking the AI about? The AI makes the real call."""
     t = text.strip()
-    if len(t.split()) < 3 or FILLER.match(t):
+    if len(t.split()) < 3 or FILLER.match(t) or SMALL_TALK.search(t):
         return False
     return "?" in t or bool(QUESTION_START.match(t))
 
@@ -177,6 +184,8 @@ class Assistant:
         self._busy = False
         self._last_screen = 0.0
         self._ids = 0
+        self._pending: Line | None = None  # a question waiting for its speaker to finish
+        self._judged: set[float] = set()  # questions already sent to the AI (by start time): never twice
         self._thread = threading.Thread(target=self._work, daemon=True)
         self._thread.start()
 
@@ -191,18 +200,24 @@ class Assistant:
             # the AI is told to skip a question Me has already answered.
             if not self.auto or line.speaker == "Me":
                 return
-            if self._timer:  # the speaker kept going: wait for them to finish
+            if looks_like_question(line.text):
+                self._pending = line
+            elif not (self._pending and line.start - self._pending.end < 4):
+                return  # not a question, and none waiting
+            # Wait until the speaker has finished; then the question is judged once.
+            if self._timer:
                 self._timer.cancel()
-                self._timer = None
-            if looks_like_question(line.text) or self._recent_question(line.start):
-                self._timer = threading.Timer(SETTLE, self._jobs.put, args=(("auto", None),))
-                self._timer.daemon = True
-                self._timer.start()
+            self._timer = threading.Timer(SETTLE, self._settled)
+            self._timer.daemon = True
+            self._timer.start()
 
-    def _recent_question(self, now: float) -> bool:
-        """A question a moment ago, with this line still part of the same turn."""
-        recent = [l for l in self.lines[-4:-1] if l.speaker != "Me" and now - l.end < 4]
-        return any(looks_like_question(l.text) for l in recent)
+    def _settled(self) -> None:
+        with self._lock:
+            line, self._pending, self._timer = self._pending, None, None
+            if not line or line.start in self._judged:
+                return
+            self._judged.add(line.start)
+        self._jobs.put(("auto", line))
 
     def on_shot(self, shot: str) -> None:
         """The screen settled on something new (shots/NNNNN.jpg)."""
@@ -266,22 +281,29 @@ class Assistant:
 
         return "\n".join(f"[{stamp(l.start)}] {l.speaker}: {l.text}" for l in recent)
 
-    def _latest_question(self) -> str:
+    def _latest_question(self) -> Line | None:
+        """The last thing someone else asked in the last few minutes (Me's own lines don't count),
+        or failing that the last thing they said."""
         with self._lock:
-            lines = [l for l in self.lines[-8:] if l.speaker != "Me"]
+            lines = [l for l in self.lines if l.speaker != "Me"]
         if not lines:
-            return ""
-        turn = [lines[-1]]
-        for l in reversed(lines[:-1]):
-            if turn[0].start - l.end > 4:
-                break
-            turn.insert(0, l)
-        return " ".join(l.text for l in turn)
+            return None
+        lines = [l for l in lines if l.end >= lines[-1].end - RECENT]
+        return next((l for l in reversed(lines) if looks_like_question(l.text)), lines[-1])
+
+    def _question_text(self, line: Line) -> str:
+        """The question as asked: the line, with a short lead-in just before it ("Daniel," "So,")."""
+        with self._lock:
+            before = [l for l in self.lines if l.speaker == line.speaker and l.end <= line.start]
+        if before and line.start - before[-1].end < 1.0 and len(before[-1].text.split()) <= 3:
+            return f"{before[-1].text} {line.text}"
+        return line.text
 
     def _answer(self, trigger: str, arg) -> None:
         shot = parent = None
         if trigger in ("auto", "answer"):
-            question = self._latest_question()
+            line = arg if trigger == "auto" else self._latest_question()
+            question = self._question_text(line) if line else ""
             if not question:
                 events.assist({"kind": "notice", "text": "Nothing has been asked yet."})
                 return

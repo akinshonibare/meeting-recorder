@@ -52,3 +52,21 @@ def test_drop_echo_keeps_my_own_words():
     me = [pipeline.Segment(0.5, 2.5, "the launch is on January fifteenth", "Me"),
           pipeline.Segment(1.0, 2.0, "sounds good to me", "Me")]
     assert [m.text for m in pipeline.drop_echo(me, them)] == ["sounds good to me"]
+
+
+def test_names_given_to_speakers_survive_a_redo_and_tidy_the_notes(tmp_path):
+    engines.use(transcriber=FakeTranscriber(), diarizer=FakeDiarizer())
+    d = tmp_path / "2026-12-21 1000"
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"started_at": "2026-12-21T10:00:00"}))
+    write_track(d / "mic.caf", 0.05)
+    write_track(d / "system.caf", 0.6)
+    pipeline.process(d)
+    (d / "summary.md").write_text("- **Speaker 2 (likely Dana)**: send it\n- [ ] **Dana (Speaker 2)**: call\n")
+
+    pipeline.rename_speaker(d, "Speaker 2", "Dana")
+    assert (d / "summary.md").read_text() == "- **Dana**: send it\n- [ ] **Dana**: call\n"
+
+    pipeline.process(d)  # redo the transcript: the name stays
+    speakers = {p["speaker"] for p in json.loads((d / "transcript.json").read_text())}
+    assert speakers == {"Speaker 1", "Me", "Dana"}

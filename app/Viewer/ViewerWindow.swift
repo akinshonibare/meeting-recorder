@@ -101,7 +101,7 @@ struct SidebarRow: View {
                 if meeting.duration > 0 { Text(clock(meeting.duration)) }
                 if meeting.shotCount > 0 { Image(systemName: "photo") }
                 if meeting.hasVideo { Image(systemName: "video") }
-                if !meeting.hasTranscript { Text("processing").italic() }
+                if !meeting.hasTranscript { Text(meeting.isRecording ? "recording" : "processing").italic() }
             }
             .font(.caption).foregroundStyle(.secondary)
         }

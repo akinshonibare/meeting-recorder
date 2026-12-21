@@ -343,7 +343,7 @@ extension Meeting {
         var parts: [String] = []
         if let started { parts.append(started.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute())) }
         if duration > 0 { parts.append(clock(duration)) }
-        if !hasTranscript { parts.append("processing") }
+        if !hasTranscript { parts.append(isRecording ? "recording" : "processing") }
         return parts.joined(separator: " · ")
     }
 }

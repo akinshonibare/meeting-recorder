@@ -68,7 +68,7 @@ struct DetailHeader: View {
                 .focused($titleFocused)
                 .onSubmit(saveTitle)
                 .onExitCommand { editingTitle = false }
-                .onAppear { titleFocused = true }
+                .onAppear { DispatchQueue.main.async { titleFocused = true } }  // the field must exist first
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(meeting.title).font(.title.weight(.bold)).textSelection(.enabled)

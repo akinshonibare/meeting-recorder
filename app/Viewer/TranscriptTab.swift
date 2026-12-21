@@ -12,6 +12,7 @@ struct TranscriptTab: View {
     @Binding var filter: String
     let openShot: (Shot) -> Void
     let fixWord: (String) -> Void
+    var recording = false
     @State private var follow = true
 
     enum Item: Identifiable {
@@ -50,7 +51,7 @@ struct TranscriptTab: View {
     var body: some View {
         if lines.isEmpty {
             ContentUnavailableView("No transcript yet", systemImage: "waveform",
-                                   description: Text("This meeting is still being processed."))
+                                   description: Text(recording ? "The transcript is made when the recording stops." : "This meeting is still being processed."))
         } else {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {

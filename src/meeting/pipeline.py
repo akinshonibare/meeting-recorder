@@ -226,7 +226,14 @@ def process(d: Path, *, room: bool | None = None, speakers: int | None = None, s
         if fixed:
             say(f"• corrected {fixed} learned word(s)")
 
-    # 4. Write it out.
+    # 4. Names the person gave speakers before ("Speaker 2" -> "Samantha") survive a redo.
+    # Speaker separation numbers speakers in the order they first talk, so the labels repeat.
+    given = meta.get("speaker_names") or {}
+    if given:
+        for sg in segs:
+            sg.speaker = given.get(sg.speaker, sg.speaker)
+
+    # 5. Write it out.
     paras = paragraphs(segs)
     meta["transcribed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     write_meta(d, meta)
@@ -268,6 +275,8 @@ def rename_speaker(d: Path, old: str, new: str) -> int:
         # "Speaker 2 (likely Samantha)" -> "Samantha"; then plain "Speaker 2" -> "Samantha".
         pat = re.escape(old) + r"(?!\d)"
         text = re.sub(pat + r" \((?:likely|probably|possibly)?\s*[^)]*\)", new, s.read_text())
+        # "Daniel (Speaker 2)" -> "Daniel", not "Daniel (Daniel)".
+        text = re.sub(re.escape(new) + r" \(" + pat + r"\)", new, text)
         text = re.sub(pat, new, text)
         s.write_text(text)
     return changed
