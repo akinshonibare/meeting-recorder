@@ -131,3 +131,26 @@ def test_new_screens_are_checked_only_when_turned_on_and_not_too_often(tmp_path,
     helper.on_shot("shots/00011.jpg")  # too soon after the last one
     run(helper)
     assert [(e["kind"], e.get("shot")) for e in out()] == [("question", "shots/00010.jpg"), ("skip", None)]
+
+
+def test_nothing_is_spent_on_screens_or_expansions_that_have_nothing_to_do_with_the_meeting(
+        tmp_path, monkeypatch, capsys):
+    out = collect(monkeypatch, capsys)
+    w = FakeWriter(lambda prompt: "SKIP" if "Look at" in prompt else "**Use a dict.**")
+    engines.use(ai=w)
+    helper = assist.Assistant(tmp_path, notes=tmp_path / "n", auto=False, grab_screen=lambda: "shots/00007.jpg")
+    helper.command({"cmd": "screen"})  # an unrelated screen: a note, no card
+    time.sleep(0.3)
+    helper.command({"cmd": "expand", "id": 1})  # it was skipped: nothing to expand, no call
+    helper.command({"cmd": "ask", "text": "Fastest lookup structure?"})
+    time.sleep(0.3)
+    helper.command({"cmd": "expand", "id": 2})
+    time.sleep(0.3)
+    helper.command({"cmd": "expand", "id": 2})  # a second time: no call
+    run(helper)
+    kinds = [(e["kind"], e.get("trigger") or e.get("text")) for e in out() if e["kind"] in ("question", "skip", "notice")]
+    assert kinds == [("question", "screen"), ("skip", None),
+                     ("notice", "Nothing on your screen to answer for this meeting."),
+                     ("question", "ask"), ("question", "expand"), ("notice", "Already expanded.")]
+    assert len(w.calls) == 3
+    assert "SKIP" in w.calls[0]["system"] and "SKIP" in w.calls[2]["system"]  # screen and expand may skip

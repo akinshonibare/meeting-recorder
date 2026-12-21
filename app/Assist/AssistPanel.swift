@@ -16,6 +16,15 @@ final class AssistPanel: NSObject, NSWindowDelegate {
     var restingOpacity: Double {
         didSet { UserDefaults.standard.set(restingOpacity, forKey: "assistOpacity"); fade() }
     }
+    /// Typing questions into the panel. Off by default: typing needs the keyboard, which takes focus
+    /// away from the app or page you're in. Everything else in the panel works without focus.
+    var typing: Bool {
+        didSet {
+            UserDefaults.standard.set(typing, forKey: "assistTyping")
+            panel?.allowsKey = typing
+            if !typing { panel?.resignKey() }
+        }
+    }
     /// Clicks go to whatever is underneath. ⌃⌥⌘H (show/hide) turns this off again.
     var clickThrough = false {
         didSet { panel?.ignoresMouseEvents = clickThrough; if clickThrough { hovering = false }; fade() }
@@ -23,7 +32,8 @@ final class AssistPanel: NSObject, NSWindowDelegate {
 
     init(engine: Engine) {
         self.engine = engine
-        restingOpacity = UserDefaults.standard.object(forKey: "assistOpacity") as? Double ?? 0.6
+        restingOpacity = UserDefaults.standard.object(forKey: "assistOpacity") as? Double ?? 0.85
+        typing = UserDefaults.standard.bool(forKey: "assistTyping")
     }
 
     var isVisible: Bool { panel?.isVisible == true }
@@ -55,7 +65,8 @@ final class AssistPanel: NSObject, NSWindowDelegate {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.hidesOnDeactivate = false
         p.isMovableByWindowBackground = true
-        p.becomesKeyOnlyIfNeeded = true  // buttons work without stealing the keyboard
+        p.becomesKeyOnlyIfNeeded = true  // even with typing on, only the question field takes the keyboard
+        p.allowsKey = typing
         p.backgroundColor = .clear
         p.isOpaque = false
         p.hasShadow = true
@@ -69,7 +80,7 @@ final class AssistPanel: NSObject, NSWindowDelegate {
             self?.hovering = inside
             self?.fade()
         }
-        let host = NSHostingView(rootView: AssistView(engine: engine, panel: self))
+        let host = ClickThroughHost(rootView: AssistView(engine: engine, panel: self))
         host.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(host)
         NSLayoutConstraint.activate([
@@ -93,8 +104,18 @@ final class AssistPanel: NSObject, NSWindowDelegate {
     }
 }
 
+/// The panel never becomes the active window (so the meeting app keeps focus), which means every
+/// click on it is a "first click". By default macOS spends that on bringing the window forward and
+/// the button never hears it; this makes the first click count.
+final class ClickThroughHost<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Never the active window, unless typing in it is turned on: the app or page you're in keeps focus
+/// (some sites notice when they lose it) while you click its buttons, scroll or drag it.
 final class FloatingPanel: NSPanel {
-    override var canBecomeKey: Bool { true }  // so the question field can take typing
+    var allowsKey = false
+    override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
 }
 
@@ -133,6 +154,7 @@ struct AssistView: View {
     let panel: AssistPanel
     @State private var draft = ""
     @State private var showSettings = false
+    @State private var typing = false
 
     private var assist: AssistState { engine.assist }
 
@@ -140,14 +162,16 @@ struct AssistView: View {
         VStack(spacing: 0) {
             header
             Divider().opacity(0.4)
-            if assist.visible.isEmpty {
+            if showSettings {
+                ScrollView { AssistSettings(engine: engine, panel: panel, typing: $typing) }
+            } else if assist.visible.isEmpty {
                 empty
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(assist.visible) { a in
                             AnswerCard(answer: a, latest: a.id == assist.visible.first?.id,
-                                       folder: engine.folder ?? engine.lastFolder,
+                                       folder: assist.active ? nil : engine.lastFolder,
                                        expand: { engine.expand(a.id) })
                         }
                     }
@@ -158,6 +182,8 @@ struct AssistView: View {
             footer
         }
         .foregroundStyle(.white)
+        .background(Color.black.opacity(0.45))
+        .onAppear { typing = panel.typing }
     }
 
     private var status: (String, Color) {
@@ -177,13 +203,14 @@ struct AssistView: View {
             Group {
                 IconButton(symbol: "waveform", help: "Answer what was just asked  ⌃⌥⌘A") { engine.answerLatest() }
                 IconButton(symbol: "macwindow", help: "Answer what's on your screen  ⌃⌥⌘S") { engine.answerScreen() }
-                IconButton(symbol: "slider.horizontal.3", help: "Assist settings") { showSettings.toggle() }
-                    .popover(isPresented: $showSettings, arrowEdge: .bottom) {
-                        AssistSettings(engine: engine, panel: panel)
-                    }
-                IconButton(symbol: "minus", help: "Hide  ⌃⌥⌘H") { panel.hide() }
             }
             .disabled(!assist.active)
+            .opacity(assist.active ? 1 : 0.4)
+            Group {
+                IconButton(symbol: showSettings ? "xmark" : "slider.horizontal.3",
+                           help: showSettings ? "Back to the answers" : "Assist settings") { showSettings.toggle() }
+                IconButton(symbol: "minus", help: "Hide  ⌃⌥⌘H") { panel.hide() }
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
     }
@@ -211,15 +238,18 @@ struct AssistView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let n = assist.notice, !assist.visible.isEmpty {
+                Label(n, systemImage: "info.circle").font(.caption).foregroundStyle(.orange)
+            }
             if let c = assist.caption {
                 (Text(c.speaker == "Me" ? "You: " : "\(c.speaker): ").bold() + Text(c.text))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(c.final ? 0.7 : 1)
             }
-            if assist.active {
+            if assist.active && typing {
                 HStack(spacing: 6) {
-                    TextField("Ask anything…", text: $draft)
+                    TextField("Ask anything… (typing takes focus from your page)", text: $draft)
                         .textFieldStyle(.plain)
                         .onSubmit(send)
                     Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.title3) }
@@ -228,7 +258,7 @@ struct AssistView: View {
                 }
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            } else {
+            } else if !assist.active {
                 Text("The meeting has ended. These answers are saved with it.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -267,6 +297,13 @@ struct AnswerCard: View {
     let folder: URL?
     let expand: () -> Void
     @State private var copied = false
+    @State private var open = false
+
+    /// A screen answer that found nothing: nothing to expand.
+    private var nothingThere: Bool { answer.text.lowercased().contains("on screen: nothing") }
+
+    /// The newest answer shows in full; older ones show their first line until clicked.
+    private var full: Bool { latest || open }
 
     private var icon: String {
         switch answer.trigger {
@@ -282,7 +319,7 @@ struct AnswerCard: View {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
                 Text(answer.trigger == "expand" ? "More on: \(answer.question)" : answer.question)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(full ? 2 : 1)
                 Spacer(minLength: 4)
                 Text(answer.at, style: .time).font(.caption2).foregroundStyle(.tertiary)
             }
@@ -293,11 +330,14 @@ struct AnswerCard: View {
             case .failed(let msg):
                 Label(msg, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
             default:
-                AnswerText(text: answer.text)
+                AnswerText(text: answer.text, headlineOnly: !full,
+                           maxBullets: answer.trigger == "expand" ? nil : 3)
+                    .contentShape(Rectangle())
+                    .onTapGesture { if !latest { open.toggle() } }
             }
-            if answer.status == .done {
+            if answer.status == .done && full {
                 HStack(spacing: 12) {
-                    if answer.trigger != "expand" {
+                    if answer.trigger != "expand" && !nothingThere {
                         Button("Expand", systemImage: "arrow.up.left.and.arrow.down.right", action: expand)
                     }
                     Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
@@ -326,7 +366,8 @@ struct AnswerCard: View {
 struct AssistSettings: View {
     @Bindable var engine: Engine
     let panel: AssistPanel
-    @State private var opacity: Double = 0.6
+    @Binding var typing: Bool
+    @State private var opacity: Double = 0.85
     @State private var clickThrough = false
 
     var body: some View {
@@ -334,12 +375,15 @@ struct AssistSettings: View {
             Toggle("Answer questions asked on the call by itself", isOn: $engine.assistAuto)
             Toggle("Look at each new screen for a question", isOn: $engine.assistScreenAuto)
             Toggle("Search the web when it helps (slower)", isOn: $engine.assistWeb)
-            Divider()
-            Text("What's this meeting about?").font(.caption).foregroundStyle(.secondary)
-            TextField("e.g. Intake call with a new client; I'm the nurse", text: $engine.brief, axis: .vertical)
-                .lineLimit(2...4)
-                .onSubmit { engine.sendBrief() }
-                .onChange(of: engine.brief) { engine.sendBrief() }
+            Toggle("Type questions here (takes focus from your page while typing)", isOn: $typing)
+                .onChange(of: typing) { panel.typing = typing }
+            if typing {
+                Text("What's this meeting about?").font(.caption).foregroundStyle(.secondary)
+                TextField("e.g. Intake call with a new client; I'm the nurse", text: $engine.brief, axis: .vertical)
+                    .lineLimit(2...4)
+                    .onSubmit { engine.sendBrief() }
+                    .onChange(of: engine.brief) { engine.sendBrief() }
+            }
             Divider()
             Text("See-through when the mouse isn't over it").font(.caption).foregroundStyle(.secondary)
             Slider(value: $opacity, in: 0.2...1) { EmptyView() } minimumValueLabel: {
@@ -351,12 +395,17 @@ struct AssistSettings: View {
             Toggle("Let clicks pass through (⌃⌥⌘H brings it back)", isOn: $clickThrough)
                 .onChange(of: clickThrough) { panel.clickThrough = clickThrough }
             Divider()
-            Button("Open my notes for Assist…", systemImage: "folder") { engine.openAssistNotes() }
+            if engine.assist.active {
+                Text("Your notes for Assist open from the menu bar (opening them here would switch apps).")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button("Open my notes for Assist…", systemImage: "folder") { engine.openAssistNotes() }
+            }
         }
         .toggleStyle(.switch)
         .controlSize(.small)
         .padding(16)
-        .frame(width: 320)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
             opacity = panel.restingOpacity
             clickThrough = panel.clickThrough
@@ -366,73 +415,99 @@ struct AssistSettings: View {
 
 // MARK: - answer text
 
-/// The answer as it streams in: paragraphs and lists with **bold** and `code`, and code blocks.
+/// The answer as it streams in, laid out to be read at a glance: the first line as a headline,
+/// bullets as a list, code as code. With `headlineOnly`, just the headline.
 struct AnswerText: View {
     let text: String
+    var headlineOnly = false
+    /// Bullets shown before "more" (nil: all).
+    var maxBullets: Int? = nil
+    @State private var allBullets = false
 
     enum Part: Hashable {
-        case prose(String)
+        case context(String)  // "On screen: …"
+        case headline(String)
+        case bullet(String)
+        case line(String)
         case code(String)
     }
 
     private var parts: [Part] {
         var out: [Part] = []
-        var prose: [String] = []
         var code: [String]? = nil
-        func flushProse() {
-            let joined = prose.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                for para in joined.components(separatedBy: "\n\n") where !para.trimmingCharacters(in: .whitespaces).isEmpty {
-                    out.append(.prose(para))
-                }
+        var headed = false
+        for raw in text.components(separatedBy: "\n") {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("```") {
+                if let c = code { out.append(.code(c.joined(separator: "\n"))); code = nil } else { code = [] }
+                continue
             }
-            prose = []
-        }
-        for line in text.components(separatedBy: "\n") {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                if let c = code {
-                    out.append(.code(c.joined(separator: "\n")))
-                    code = nil
-                } else {
-                    flushProse()
-                    code = []
-                }
-            } else if code != nil {
-                code!.append(line)
+            if code != nil { code!.append(raw); continue }
+            if t.isEmpty { continue }
+            if t.lowercased().hasPrefix("on screen:") || t.lowercased().hasPrefix("**on screen:**") {
+                out.append(.context(t.replacingOccurrences(of: "**", with: "")))
+            } else if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("• ") {
+                out.append(.bullet(String(t.dropFirst(2))))
+            } else if !headed {
+                headed = true
+                out.append(.headline(t.replacingOccurrences(of: "**", with: "")))
             } else {
-                prose.append(line)
+                out.append(.line(t))
             }
         }
-        flushProse()
         if let c = code { out.append(.code(c.joined(separator: "\n"))) }  // still being written
         return out
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+        let (shown, hidden) = visibleParts()
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, part in
                 switch part {
-                case .prose(let s):
+                case .context(let s):
+                    Text(s).font(.caption).foregroundStyle(.secondary)
+                case .headline(let s):
                     Text(Self.inline(s))
-                        .font(.system(size: 13.5))
-                        .lineSpacing(2)
-                        .textSelection(.enabled)
+                        .font(.system(size: headlineOnly ? 14 : 17, weight: .semibold))
+                        .lineLimit(headlineOnly ? 1 : nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .bullet(let s):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Circle().fill(.yellow.opacity(0.9)).frame(width: 5, height: 5).alignmentGuide(.firstTextBaseline) { $0.height + 1 }
+                        Text(Self.inline(s)).font(.system(size: 14.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .line(let s):
+                    Text(Self.inline(s)).font(.system(size: 14.5))
                         .fixedSize(horizontal: false, vertical: true)
                 case .code(let c):
                     CodeBlock(code: c)
                 }
             }
+            if hidden > 0 {
+                Button("+\(hidden) more") { allBullets = true }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
+    /// What to show, and how many bullets are held back behind "more".
+    private func visibleParts() -> ([Part], Int) {
+        if headlineOnly { return (parts.filter { if case .headline = $0 { true } else { false } }, 0) }
+        guard let maxBullets, !allBullets else { return (parts, 0) }
+        var seen = 0, hidden = 0
+        let shown = parts.filter {
+            guard case .bullet = $0 else { return true }
+            seen += 1
+            if seen > maxBullets { hidden += 1; return false }
+            return true
+        }
+        return (shown, hidden)
+    }
+
     static func inline(_ s: String) -> AttributedString {
-        let bulleted = s.components(separatedBy: "\n").map { line -> String in
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("- ") || t.hasPrefix("* ") { return "•  " + t.dropFirst(2) }
-            return line
-        }.joined(separator: "\n")
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: bulleted, options: options)) ?? AttributedString(bulleted)
+        return (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
     }
 }
 
@@ -445,7 +520,6 @@ struct CodeBlock: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: 12, design: .monospaced))
-                    .textSelection(.enabled)
                     .padding(10)
                     .padding(.trailing, 24)
             }

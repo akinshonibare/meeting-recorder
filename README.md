@@ -64,8 +64,15 @@ notes: put files in `~/Library/Application Support/meeting-recorder/assist/` (CV
 an intake sheet; "My notes for Assist…" opens it). Turn on web search in the panel if you want it
 (slower). Facts about you come only from your notes; it says "Not in your notes" otherwise.
 
-The panel never takes focus from your meeting app, fades when the mouse isn't over it (you pick
-how much), can let clicks pass through (⌃⌥⌘H brings it back), and hides with ⌃⌥⌘H. It is left out
+Answers are made to be read at a glance: the answer in one bold line, then up to three short
+talking points (code only when you're asked to write some). Older answers fold to their first line.
+
+The panel never takes focus from the app or page you're in (some sites notice when they lose it):
+its buttons, scrolling and dragging all work without it, and so do the hotkeys. Typing questions into
+it is the one thing that needs the keyboard, so it's off unless you turn it on in the panel's
+settings. It fades when the mouse isn't over it (you pick how much), can let clicks pass through
+(⌃⌥⌘H brings it back), and hides with ⌃⌥⌘H. Screens with nothing to do with the meeting get a short
+note instead of an answer, and nothing is expanded twice, so calls aren't wasted. It is left out
 of this app's own screen pictures, and macOS is asked to leave it out of screen sharing, though
 not every sharing app honours that, so check before relying on it. Answers are saved with the
 meeting in `assist.json`. From the command line: `meeting record --assist [--brief …] [--web]`.

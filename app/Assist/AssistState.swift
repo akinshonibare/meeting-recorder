@@ -73,6 +73,10 @@ final class AssistState {
             if let i = index(e.id) { answers[i].status = .failed(e.message ?? "Something went wrong.") }
         case "notice":
             notice = e.text
+            let shown = e.text
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                if self?.notice == shown { self?.notice = nil }
+            }
         default:
             break
         }

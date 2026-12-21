@@ -48,20 +48,19 @@ code snippets. Plain text and Markdown work best; PDFs and other files are read 
 SYSTEM = """You help "Me" (the person using this app) during a live meeting by suggesting what to say.
 Me reads your answer mid-conversation, so make it easy to pick up at a glance and then talk through.
 
-How to answer:
-- Fit the length to the question. A quick factual question gets a sentence or two. An open or technical
-  question (explain, walk me through, tell me about, why, how would you, design, compare) gets one
-  developed answer Me can talk through: a clear first sentence that answers it, then the explanation in
-  a few short paragraphs or numbered steps that build on each other. One coherent answer, not a list of
-  alternatives or disconnected fragments.
+How to answer: Me only glances at it mid-sentence, so it must be readable in two seconds.
+- First line: the answer itself in **bold**, at most 12 words, something Me can say straight away.
+- Then at most 3 bullets ("- "), never more, at most 10 words each: talking points to speak from, key words first,
+  not sentences to read out. A quick factual question gets the bold line only.
+- No paragraphs, no preamble, no headings, nothing over 60 words in all.
+- Technical or open questions (explain, design, compare, how would you): the bold line names the
+  approach; the bullets give the key steps, the main trade-off or the complexity. Code only if Me is
+  asked to write code: then at most 12 lines in a code block after the bullets.
 - Write it the way Me would say it: first person where it fits, plain spoken English.
-- Programming: the idea in a sentence, the steps, a short code block (the language they asked for, else
-  Python), time and space complexity, and one trade-off or edge case worth mentioning.
 - Facts about Me, Me's work or business (background, prices, availability, policies): only from Me's
   notes and the conversation. If they don't say, write "Not in your notes" and suggest an honest way to
   answer. Never invent personal facts, numbers or promises.
-- Use Markdown sparingly: **bold** for the key phrase, code blocks for code. No headings, no preamble,
-  no "Great question".{web}{skip}"""
+- Markdown: only the bold first line, "- " bullets and code blocks. No "Great question".{web}{skip}"""
 
 VOICE_SKIP = """
 
@@ -79,7 +78,12 @@ If any of these fails, reply exactly SKIP and nothing else."""
 SCREEN_SKIP = """
 
 First decide whether to answer at all. Answer only if the screen shows a question, task or form that
-Me is working on and that fits this meeting, and it isn't one listed under ALREADY SUGGESTED. Otherwise
+Me is working on and that fits this meeting (see the brief and the conversation). Other apps, this
+assistant, the desktop, or anything unrelated to the meeting: reply exactly SKIP and nothing else."""
+
+EXPAND_SKIP = """
+
+If the earlier suggestion isn't about something in this meeting, or there is nothing useful to add,
 reply exactly SKIP and nothing else."""
 
 WEB_RULE = """
@@ -89,11 +93,15 @@ SCREEN_PROMPT = (
     "Look at {shot}: Me's screen right now (this app's own windows are left out). Find the question, "
     "task or form Me is dealing with there (a coding problem, a question in a chat or document, an "
     "intake form…); if there are several, the one the conversation is about, else the most prominent. "
-    "Start with one line: **On screen:** what is being asked, in a few words. Then answer it as above. "
+    "Start with one line: On screen: what is being asked, in at most 8 words (not bold). Then "
+    "answer it as above. "
     "Answer only what is on the screen: questions spoken on the call are answered separately, so never "
-    "fall back to one of those. If the screen shows nothing to answer, write only the line "
-    "**On screen:** nothing to answer (and what it shows, in a few words), and nothing after it."
+    "fall back to one of those."
 )
+
+# Said last, where it's followed best.
+SHORT = (" Format: the bold answer line (12 words at most), then at most 3 bullets of at most 10 words. "
+         "Nothing else.")
 
 QUESTION_START = re.compile(
     r"^(so,? |and |okay,? |ok,? |alright,? |now,? |then,? )*"
@@ -280,9 +288,12 @@ class Assistant:
         elif trigger == "ask":
             question = arg
         elif trigger == "expand":
-            parent = next((a for a in self.answers if a.id == arg), None)
+            parent = next((a for a in self.answers if a.id == arg and a.status == "done"), None)
             if not parent:
                 return
+            if any(a.parent == parent.id for a in self.answers):
+                events.assist({"kind": "notice", "text": "Already expanded."})
+                return  # no second call for the same thing
             question, shot = parent.question, parent.shot
         else:  # screen, screen-auto
             shot = arg or (self.grab_screen() if self.grab_screen else None)
@@ -299,7 +310,8 @@ class Assistant:
                        "shot": shot, "parent": answer.parent})
 
         notes, files = load_notes(self.notes)
-        skip = VOICE_SKIP if trigger == "auto" else SCREEN_SKIP if trigger == "screen-auto" else ""
+        skip = {"auto": VOICE_SKIP, "screen": SCREEN_SKIP, "screen-auto": SCREEN_SKIP,
+                "expand": EXPAND_SKIP}.get(trigger, "")
         system = SYSTEM.format(web=WEB_RULE if self.web else "", skip=skip)
         spellings = words.spellings()
         if spellings:
@@ -315,20 +327,21 @@ class Assistant:
             + ("\n\nALREADY SUGGESTED\n\n" + "\n".join(f"- {a.question}" for a in done) if done else "")
         )
         if trigger == "ask":
-            prompt = f"Me asks you: {question}"
+            prompt = f"Me asks you: {question}" + SHORT
         elif trigger == "answer":
-            prompt = f"Suggest what Me could say to the latest question: {question}"
+            prompt = f"Suggest what Me could say to the latest question: {question}" + SHORT
         elif trigger == "auto":
-            prompt = "Suggest what Me could say now, or SKIP."
+            prompt = "Suggest what Me could say now, or SKIP." + SHORT
         elif trigger == "expand":
             prompt = (f"Me wants more on this. The question: {question}\n\nYour earlier suggestion:\n"
-                      f"{parent.text}\n\nGive the fuller version Me can talk through: go deeper on the "
-                      "reasoning, add a concrete example, and the follow-up questions they might ask, "
-                      "with short answers.")
+                      f"{parent.text}\n\nGive a fuller version, still glanceable: the bold first line, then "
+                      "up to 6 short bullets (the reasoning, a concrete example), then a line "
+                      "**Likely follow-ups** and up to 2 bullets of the form 'question? short answer'. "
+                      "At most 150 words; code only if it helps, at most 20 lines.")
             if shot:
                 prompt += f" The screen it was about is {shot}."
         else:
-            prompt = SCREEN_PROMPT.format(shot=shot) + (" Or SKIP." if trigger == "screen-auto" else "")
+            prompt = SCREEN_PROMPT.format(shot=shot) + (" Or SKIP." if trigger == "screen-auto" else "") + SHORT
 
         tools = (["Read"] if files or shot else []) + (["WebSearch", "WebFetch"] if self.web else [])
         try:
@@ -353,6 +366,10 @@ class Assistant:
             answer.status = "skipped"
             self.answers.remove(answer)
             events.assist({"kind": "skip", "id": answer.id})
+            why = {"screen": "Nothing on your screen to answer for this meeting.",
+                   "expand": "Nothing more to add to that one."}.get(trigger)
+            if why:
+                events.assist({"kind": "notice", "text": why})
             return
         answer.text = answer.text.strip()
         answer.status = "done"
