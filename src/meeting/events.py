@@ -15,13 +15,34 @@
                                  (detail: e.g. "45%" while separating voices)
        @saved <folder>           finished; the meeting is in <folder> (it may have been renamed)
        @error <kind> <message>   kind: permission | failed
+       @line <json>              live transcript (recording with --assist):
+                                 {"speaker", "start", "end", "text", "final"}; final=false is the
+                                 sentence still being spoken, replaced by the next line
+       @assist <json>            suggested answers (see assist.py), by "kind":
+                                 question {id, trigger, question, shot, parent} · delta {id, text}
+                                 (append) · done {id} · skip {id} (drop it) · error {id, message} ·
+                                 notice {text}. trigger: auto | answer | ask | screen | screen-auto |
+                                 expand; shot: the screen picture it answers (shots/NNNNN.jpg);
+                                 parent: for expand, the answer it expands
 
    Anything else on stderr is human-readable progress, shown only when something fails.
    Change a line here and in app/EngineEvents.swift together.
+
+3. App -> engine (stdin of `meeting record --assist`, one JSON object per line):
+
+       {"cmd": "answer"}                 answer what was just asked
+       {"cmd": "screen"}                 answer what's on the screen now
+       {"cmd": "expand", "id": 3}        a fuller version of answer 3
+       {"cmd": "ask", "text": "..."}     answer a typed question
+       {"cmd": "brief", "text": "..."}   what this meeting is about, used in every answer
+       {"cmd": "auto", "on": true}       spot questions and answer them without being asked
+       {"cmd": "web", "on": false}       allow web search
+       {"cmd": "screen_auto", "on": true}  also look at each new screen by itself
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -69,6 +90,23 @@ def step(name: str, text: str, detail: str = "") -> None:
 def update(name: str, detail: str) -> None:
     """New detail for the current step (e.g. a percentage); only the app shows it."""
     _emit(f"@step {name} {detail}".rstrip())
+
+
+def line(data: dict) -> None:
+    _emit("@line " + json.dumps(data, ensure_ascii=False))
+
+
+def assist(data: dict) -> None:
+    _emit("@assist " + json.dumps(data, ensure_ascii=False))
+
+
+def parse_command(text: str) -> dict | None:
+    """One app -> engine command line, or None if it isn't one."""
+    try:
+        cmd = json.loads(text)
+    except ValueError:
+        return None
+    return cmd if isinstance(cmd, dict) and isinstance(cmd.get("cmd"), str) else None
 
 
 def saved(folder: Path) -> None:

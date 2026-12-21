@@ -43,6 +43,33 @@ The **Meetings window** (from the panel, or open the app again from Spotlight) h
 Everything is saved in `~/Meetings/<date time - title>/`: `summary.md`, `transcript.md`,
 `audio.m4a`, `shots/`, `screen.mov`. Plain files you can open, search or move anywhere.
 
+## Assist: suggested answers during a meeting (off unless you turn it on)
+
+Tick **Assist** in the menu bar panel before you start. While you record, a see-through panel
+floats over your screen with answers you could give:
+
+- **To what you're asked.** The call is transcribed as it happens. When someone asks you
+  something, Claude first decides from the conversation and your brief whether you're really
+  expected to answer (small talk, rhetorical questions, questions for someone else and ones
+  already answered are skipped), then suggests an answer: a sentence for a quick fact, a
+  developed answer you can talk through for an open or technical question.
+- **To what's on your screen.** A coding problem, a question in the chat, a form: press ⌃⌥⌘S
+  (or the screen button) and it reads a fresh picture of your screen. It can also check each new
+  screen by itself (settings in the panel).
+- **When you ask.** ⌃⌥⌘A answers what was just asked; or type a question in the panel.
+  **Expand** on any answer gives a fuller version with an example and likely follow-ups.
+
+Answers come from the conversation, a brief you type ("intake call, I'm the nurse"), and your
+notes: put files in `~/Library/Application Support/meeting-recorder/assist/` (CV, FAQs, prices,
+an intake sheet; "My notes for Assist…" opens it). Turn on web search in the panel if you want it
+(slower). Facts about you come only from your notes; it says "Not in your notes" otherwise.
+
+The panel never takes focus from your meeting app, fades when the mouse isn't over it (you pick
+how much), can let clicks pass through (⌃⌥⌘H brings it back), and hides with ⌃⌥⌘H. It is left out
+of this app's own screen pictures, and macOS is asked to leave it out of screen sharing, though
+not every sharing app honours that, so check before relying on it. Answers are saved with the
+meeting in `assist.json`. From the command line: `meeting record --assist [--brief …] [--web]`.
+
 ## Privacy
 
 - Audio is transcribed on this Mac (Parakeet), and voices are told apart on this Mac (pyannote +
@@ -122,6 +149,7 @@ Put settings in `~/Library/Application Support/meeting-recorder/config.json`, or
 | `src/meeting/pipeline.py` | Mic = "Me", call = everyone else separated by voice; drops any echoed lines echo cancellation missed; applies learned words; writes the transcript. |
 | `src/meeting/words.py` | Learned words (`words.json` next to `config.json`): applied to every new transcript, sent to Claude as correct spellings. |
 | `src/meeting/summary.py` | The notes template and Q&A prompts; adds screenshots and marked moments. |
+| `src/meeting/live.py`, `assist.py` | Assist: the live transcript (from meetcap `--live`), question judging, streamed answers from your notes, the screen and the web. `app/Assist/` is the floating panel. |
 | `src/meeting/events.py` | The messages between the capture helper, the engine and the app, defined once (mirrored in `app/Model/EngineEvents.swift`). |
 | `app/` | SwiftUI menu bar app: `Model/` (running the engine, the meeting library), `MenuBar/`, `Viewer/` (one file per screen). |
 | `tests/` | `uv run pytest`: the pipeline, notes, learned words and messages, run with stand-in engines (no models, no Claude). |

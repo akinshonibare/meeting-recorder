@@ -10,10 +10,18 @@ for tool in swiftc uv ffmpeg; do
   command -v $tool >/dev/null || { echo "Missing $tool. Install it first (ffmpeg: brew install ffmpeg)."; exit 1; }
 done
 
+# Sign with your Apple Development certificate when you have one, so macOS keeps the recording
+# permissions across rebuilds (a throwaway "ad-hoc" signature changes every build, and macOS then
+# asks again). MEETING_SIGN_IDENTITY picks another identity; "-" forces ad-hoc.
+SIGN="${MEETING_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')}"
+SIGN="${SIGN:--}"
+[[ "$SIGN" == "-" ]] && echo "  (signing ad-hoc: macOS may ask for recording permission again after each update)"
+
 echo "→ building the capture helper"
 mkdir -p bin build
 swiftc -O -swift-version 5 capture/meetcap.swift -o bin/meetcap \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker capture/Info.plist
+codesign --force --sign "$SIGN" --identifier local.meeting-recorder.meetcap bin/meetcap >/dev/null
 
 echo "→ installing the meeting command"
 uv tool install --quiet --force --editable . --python 3.12
@@ -35,7 +43,7 @@ iconutil -c icns $ICONSET -o "$APP/Contents/Resources/AppIcon.icns"
 # Every Swift file under app/ except the icon script, which runs on its own.
 APP_SOURCES=(${(f)"$(find app -name '*.swift' -not -path 'app/icon/*' | sort)"})
 swiftc -parse-as-library -swift-version 5 -enable-bare-slash-regex -O $APP_SOURCES -o "$APP/Contents/MacOS/MeetingRecorder"
-codesign --force --sign - "$APP" >/dev/null
+codesign --force --sign "$SIGN" "$APP" >/dev/null
 
 DEST="$HOME/Applications/Meeting Recorder.app"
 mkdir -p "$HOME/Applications"

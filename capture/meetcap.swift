@@ -1,6 +1,6 @@
 // meetcap: records a meeting from this Mac until SIGINT/SIGTERM/SIGHUP.
 //
-//   meetcap <dir> [--shots] [--video]
+//   meetcap <dir> [--shots] [--video] [--live]
 //       <dir>/system.caf   everything the Mac plays (the other people on the call)
 //       <dir>/mic.caf      the microphone (you), with Apple's echo cancellation (the same voice
 //                          processing FaceTime uses), so the call coming out of the speakers
@@ -8,7 +8,12 @@
 //       <dir>/shots/NNNNN.jpg  with --shots: a picture of the screen each time it settles
 //                          on something new (a slide, a shared doc); NNNNN = seconds in
 //       <dir>/screen.mov   with --video: a video of the screen
+//       <dir>/system.live, <dir>/mic.live  with --live: the same audio as it is recorded, as raw
+//                          16 kHz mono 16-bit samples (no header), for live transcription
 //   meetcap --check        checks Screen & System Audio Recording permission
+//
+// SIGUSR1 while recording: save a picture of the screen right now (for Assist), reported as a
+// "shot" line like the others.
 //
 // stdout, one line each:  "recording" once started · "level <mic> <system>" four times a
 // second (0–1) · "shot <file>" when a snapshot is saved. The engine parses these in
@@ -17,6 +22,7 @@
 // Both audio tracks share one timeline (host clock at start) and gaps are filled with
 // silence, so second N in one file is second N in the other.
 
+import AppKit
 import AVFoundation
 import CoreImage
 import CoreMedia
@@ -40,8 +46,12 @@ final class Track {
     var framesWritten: AVAudioFramePosition = 0
     var sampleRate: Double = 48000
     var level: Float = 0  // smoothed RMS of what came in last
+    var live: LiveTap?
 
-    init(url: URL) { self.url = url }
+    init(url: URL, live: Bool = false) {
+        self.url = url
+        if live { self.live = LiveTap(url: url.deletingPathExtension().appendingPathExtension("live")) }
+    }
 
     /// Writes one sample buffer at its place on the shared timeline.
     func write(_ sb: CMSampleBuffer, base: CMTime) {
@@ -74,6 +84,7 @@ final class Track {
             let gap = target - framesWritten
             if gap > AVAudioFramePosition(sampleRate * 0.05) {  // ignore jitter under 50 ms
                 var remaining = gap
+                live?.silence(seconds: Double(gap) / sampleRate)
                 while remaining > 0 {
                     let n = AVAudioFrameCount(min(remaining, AVAudioFramePosition(sampleRate)))
                     guard let silence = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: n) else { break }
@@ -85,6 +96,7 @@ final class Track {
             }
 
             measure(pcm)
+            live?.append(pcm)
             try file.write(from: pcm)
             framesWritten += AVAudioFramePosition(pcm.frameLength)
         } catch {
@@ -108,7 +120,54 @@ final class Track {
         level = max(rms, level * 0.6)
     }
 
-    func close() { file = nil }  // AVAudioFile finalizes on release
+    func close() {
+        file = nil  // AVAudioFile finalizes on release
+        live?.close()
+        live = nil
+    }
+}
+
+/// A copy of a track as 16 kHz mono 16-bit samples, appended as they arrive. No header, so the
+/// engine can read the file while it grows: byte offset / 32000 = seconds into the recording.
+final class LiveTap {
+    private let handle: FileHandle
+    private let out = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    private var converter: AVAudioConverter?
+
+    init?(url: URL) {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard let h = try? FileHandle(forWritingTo: url) else { return nil }
+        handle = h
+    }
+
+    func silence(seconds: Double) {
+        let n = Int(seconds * 16000)
+        if n > 0 { handle.write(Data(count: n * 2)) }
+    }
+
+    func append(_ pcm: AVAudioPCMBuffer) {
+        if converter?.inputFormat != pcm.format {
+            converter = AVAudioConverter(from: pcm.format, to: out)
+            converter?.downmix = true
+        }
+        guard let converter, pcm.frameLength > 0 else { return }
+        let capacity = AVAudioFrameCount(Double(pcm.frameLength) * 16000 / pcm.format.sampleRate) + 64
+        guard let dst = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: capacity) else { return }
+        var fed = false
+        var error: NSError?
+        // .noDataNow (not .endOfStream) keeps the resampler's state for the next buffer.
+        converter.convert(to: dst, error: &error) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true
+            status.pointee = .haveData
+            return pcm
+        }
+        if dst.frameLength > 0, let p = dst.int16ChannelData {
+            handle.write(Data(bytes: p[0], count: Int(dst.frameLength) * 2))
+        }
+    }
+
+    func close() { try? handle.close() }
 }
 
 // MARK: - screen snapshots
@@ -274,14 +333,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     var echoMic: EchoCancelledMic?
     var base = CMTime.invalid
     var meter: DispatchSourceTimer?
+    var filter: SCContentFilter?
+    var displaySize = CGSize(width: 1920, height: 1080)
     private var finishedVideo: CheckedContinuation<Void, Never>?
 
-    init(dir: URL, shots: Bool, video: Bool) {
+    init(dir: URL, shots: Bool, video: Bool, live: Bool) {
         self.dir = dir
         wantShots = shots
         wantVideo = video
-        system = Track(url: dir.appendingPathComponent("system.caf"))
-        mic = Track(url: dir.appendingPathComponent("mic.caf"))
+        system = Track(url: dir.appendingPathComponent("system.caf"), live: live)
+        mic = Track(url: dir.appendingPathComponent("mic.caf"), live: live)
     }
 
     func start() async throws {
@@ -294,6 +355,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             $0.bundleIdentifier == "local.meeting-recorder" || $0.processID == getpid()
         }
         let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
+        self.filter = filter
+        displaySize = CGSize(width: CGFloat(display.width) * CGFloat(filter.pointPixelScale),
+                             height: CGFloat(display.height) * CGFloat(filter.pointPixelScale))
 
         base = CMClockGetTime(CMClockGetHostTimeClock())
 
@@ -360,6 +424,31 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         t.resume()
         meter = t
+    }
+
+    /// A picture of the screen now, sharp enough to read code and small text, without this app's
+    /// windows (the Assist panel). Saved with the other snapshots.
+    func snapNow() async {
+        guard let filter, base.isValid else { return }
+        let cfg = SCStreamConfiguration()
+        let scale = min(1, 2400 / displaySize.width)
+        cfg.width = Int(displaySize.width * scale)
+        cfg.height = Int(displaySize.height * scale)
+        cfg.showsCursor = false
+        do {
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let dir = self.dir.appendingPathComponent("shots", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var t = Int(CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), base)))
+            while FileManager.default.fileExists(atPath: dir.appendingPathComponent(String(format: "%05d.jpg", t)).path) { t += 1 }
+            let name = String(format: "%05d.jpg", t)
+            let rep = NSBitmapImageRep(cgImage: image)
+            guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else { return }
+            try data.write(to: dir.appendingPathComponent(name))
+            emit("shot \(name)")
+        } catch {
+            log("meetcap: couldn't take a picture of the screen: \(error.localizedDescription)")
+        }
     }
 
     func stop() async {
@@ -440,13 +529,14 @@ if args.first == "--check" {
 }
 
 guard let dirArg = args.first(where: { !$0.hasPrefix("--") }) else {
-    log("usage: meetcap <output-dir> [--shots] [--video] | meetcap --check")
+    log("usage: meetcap <output-dir> [--shots] [--video] [--live] | meetcap --check")
     exit(64)
 }
 let dir = URL(fileURLWithPath: dirArg, isDirectory: true)
 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-let recorder = Recorder(dir: dir, shots: args.contains("--shots"), video: args.contains("--video"))
+let recorder = Recorder(dir: dir, shots: args.contains("--shots"), video: args.contains("--video"),
+                        live: args.contains("--live"))
 var stopping = false
 
 func handleStop() {
@@ -460,6 +550,10 @@ func handleStop() {
 }
 
 var sources: [DispatchSourceSignal] = []
+signal(SIGUSR1, SIG_IGN)
+let snapSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+snapSource.setEventHandler { Task { await recorder.snapNow() } }
+snapSource.resume()
 for sig in [SIGINT, SIGTERM, SIGHUP] {  // SIGHUP: the terminal closed. Finish the files anyway.
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)

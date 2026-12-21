@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 
@@ -8,7 +9,8 @@ struct MeetingRecorderApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuPanel(engine: delegate.engine, library: delegate.library, viewer: delegate.viewer)
+            MenuPanel(engine: delegate.engine, library: delegate.library, viewer: delegate.viewer,
+                      assistPanel: delegate.assistPanel)
         } label: {
             StatusLabel(engine: delegate.engine)
         }
@@ -21,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let engine = Engine()
     let library = Library()
     lazy var viewer = ViewerWindow(engine: engine, library: library)
+    lazy var assistPanel = AssistPanel(engine: engine)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         library.reload()
@@ -33,6 +36,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         HotKey.register { [weak self] in self?.engine.toggleRecording() }
+        engine.onAssistStart = { [weak self] in self?.assistPanel.show() }
+        engine.onAssistEnabled = { [weak self] on in self?.assistKeys(on) }
+        assistKeys(engine.assistEnabled)
+    }
+
+    /// Assist's keys exist only while Assist is turned on, so they don't take keys from other apps otherwise.
+    private func assistKeys(_ on: Bool) {
+        guard on else {
+            [HotKey.answer, HotKey.screen, HotKey.panel].forEach(HotKey.unregister)
+            return
+        }
+        HotKey.register(HotKey.answer, key: kVK_ANSI_A) { [weak self] in
+            guard let self, engine.assisting else { return }
+            assistPanel.show()
+            engine.answerLatest()
+        }
+        HotKey.register(HotKey.screen, key: kVK_ANSI_S) { [weak self] in
+            guard let self, engine.assisting else { return }
+            assistPanel.show()
+            engine.answerScreen()
+        }
+        HotKey.register(HotKey.panel, key: kVK_ANSI_H) { [weak self] in
+            guard let self, engine.assisting || assistPanel.isVisible else { return }
+            assistPanel.toggle()
+        }
     }
 
     /// Opening the app again (Spotlight, Finder, Dock) brings up the meetings window.

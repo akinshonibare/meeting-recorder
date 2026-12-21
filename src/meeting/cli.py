@@ -130,18 +130,26 @@ def cmd_record(a) -> None:
         cmd.append("--shots")
     if a.video:
         cmd.append("--video")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    if a.assist:
+        cmd.append("--live")
+        if a.no_shots and a.screen_auto:
+            cmd.append("--shots")  # looking at new screens needs the snapshots
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, bufsize=1)
     first = events.parse_capture(proc.stdout.readline())
     if not first or first[0] != "recording":
         proc.wait()
         err = proc.stderr.read().strip() or "Recording didn't start."
         shutil.rmtree(d, ignore_errors=True)
-        denied = any(k in err.lower() for k in ("tcc", "declined", "permission", "not authorized"))
+        # meetcap always adds a hint about permissions; judge by the error itself.
+        cause = " ".join(l for l in err.splitlines() if not l.startswith("If this is a permission error")).lower()
+        denied = any(k in cause for k in ("tcc", "declined", "not authorized", "permission denied", "not permitted"))
         events.error("permission" if denied else "failed", err)
         raise SystemExit(err)
 
     # meetcap keeps talking on stdout: sound levels and snapshots. Keep the latest.
     live = {"mic": 0.0, "call": 0.0, "shots": 0}
+    screen = Screen(proc)
 
     def listen():
         for line in proc.stdout:
@@ -154,6 +162,7 @@ def cmd_record(a) -> None:
             elif kind == "shot":
                 live["shots"] += 1
                 events.shot(args[0])
+                screen.saw(args[0])
 
     app_mode = events.app_mode()
     threading.Thread(target=listen, daemon=True).start()
@@ -165,6 +174,10 @@ def cmd_record(a) -> None:
 
     signal.signal(signal.SIGINT, stop_requested)
     signal.signal(signal.SIGTERM, stop_requested)
+
+    transcript = helper = None
+    if a.assist:
+        transcript, helper = start_assist(d, a, screen)
 
     PIDFILE.write_text(json.dumps({"pid": os.getpid(), "dir": str(d)}))
     started = time.time()
@@ -191,6 +204,11 @@ def cmd_record(a) -> None:
             except subprocess.TimeoutExpired:
                 proc.terminate()
         PIDFILE.unlink(missing_ok=True)
+    if transcript:
+        transcript.stop()
+        helper.close()
+        for f in d.glob("*.live"):
+            f.unlink()
     if not app_mode:
         say("")
     events.step(AUDIO, f"stopped after {stamp(time.time() - started)}")
@@ -203,6 +221,62 @@ def cmd_record(a) -> None:
         finish(d, summarize=not a.no_summary, model=a.model, extra=a.prompt)
     except KeyboardInterrupt:
         say(f"\nInterrupted. The audio is saved; finish later with: meeting process \"{d.name}\"")
+
+
+class Screen:
+    """Pictures of the screen from meetcap: on request (SIGUSR1), and the ones it takes by itself."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.helper = None
+        self._waiting = threading.Event()
+        self._got: str | None = None
+
+    def saw(self, name: str) -> None:
+        if self._waiting.is_set():
+            self._got = name
+            self._waiting.clear()
+        elif self.helper:
+            self.helper.on_shot(f"shots/{name}")
+
+    def grab(self, timeout: float = 5.0) -> str | None:
+        """A picture of the screen now, as shots/NNNNN.jpg."""
+        self._got = None
+        self._waiting.set()
+        self.proc.send_signal(signal.SIGUSR1)
+        deadline = time.time() + timeout
+        while self._waiting.is_set() and time.time() < deadline:
+            time.sleep(0.05)
+        self._waiting.clear()
+        return f"shots/{self._got}" if self._got else None
+
+
+def start_assist(d: Path, a, screen: Screen):
+    """Live transcript + suggested answers while recording. Commands come on stdin from the app."""
+    from . import assist, live
+
+    helper = assist.Assistant(d, brief=a.brief or "", web=a.web, auto=not a.no_auto,
+                              screen_auto=a.screen_auto, grab_screen=screen.grab)
+    screen.helper = helper
+
+    def on_line(line):
+        events.line(line.__dict__)
+        helper.on_line(line)
+
+    transcript = live.LiveTranscript(d, on_line, room=a.room)
+    transcript.start()
+
+    if events.app_mode():
+        def commands():
+            for text in sys.stdin:
+                cmd = events.parse_command(text)
+                if cmd:
+                    helper.command(cmd)
+
+        threading.Thread(target=commands, daemon=True).start()
+    else:
+        say(f"Assist is on: answers appear here. Your notes for it: {assist.notes_folder()}")
+    return transcript, helper
 
 
 def cmd_stop(a) -> None:
@@ -367,6 +441,14 @@ def main(argv=None) -> None:
     r.add_argument("--speakers", type=int, help="how many voices to expect (other side of the call, or the room)")
     r.add_argument("--no-shots", action="store_true", help="don't save pictures of the screen when it changes")
     r.add_argument("--video", action="store_true", help="also record a video of the screen (large files)")
+    r.add_argument("--assist", action="store_true",
+                   help="live transcript and suggested answers to questions you're asked")
+    r.add_argument("--brief", help="with --assist: what this meeting is about, e.g. 'intake call, I'm the nurse'")
+    r.add_argument("--web", action="store_true", help="with --assist: let answers use web search (slower)")
+    r.add_argument("--no-auto", action="store_true",
+                   help="with --assist: answer only when asked, don't spot questions by itself")
+    r.add_argument("--screen-auto", action="store_true",
+                   help="with --assist: also look at each new screen for a question or task to answer")
     summary_opts(r)
     r.set_defaults(fn=cmd_record)
 

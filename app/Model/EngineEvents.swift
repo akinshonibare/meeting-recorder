@@ -9,6 +9,8 @@ enum EngineEvent: Equatable {
     case step(Engine.Step, detail: String)
     case saved(folder: URL)
     case error(permission: Bool, message: String)
+    case line(LiveLine)
+    case assist(AssistEvent)
 
     static func parse(_ line: String) -> EngineEvent? {
         guard line.hasPrefix("@"), let space = line.firstIndex(of: " ") else { return nil }
@@ -28,6 +30,10 @@ enum EngineEvent: Equatable {
             return .step(step, detail: parts.count > 1 ? parts[1] : "")
         case "saved":
             return .saved(folder: URL(fileURLWithPath: rest))
+        case "line":
+            return (try? JSONDecoder().decode(LiveLine.self, from: Data(rest.utf8))).map { .line($0) }
+        case "assist":
+            return (try? JSONDecoder().decode(AssistEvent.self, from: Data(rest.utf8))).map { .assist($0) }
         case "error":
             let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
             guard let k = parts.first else { return nil }
@@ -49,4 +55,27 @@ extension Engine.Step {
         default: return nil
         }
     }
+}
+
+/// A line of the live transcript (`@line`). `final == false`: still being spoken, replaced by the next.
+struct LiveLine: Decodable, Equatable {
+    let speaker: String
+    let start: Double
+    let end: Double
+    let text: String
+    let final: Bool
+}
+
+/// A suggested-answer update (`@assist`). Which fields are set depends on `kind`:
+/// question {id, trigger, question, shot, parent} · delta {id, text} · done {id} · skip {id} ·
+/// error {id, message} · notice {text}.
+struct AssistEvent: Decodable, Equatable {
+    let kind: String
+    var id: Int?
+    var trigger: String?
+    var question: String?
+    var shot: String?
+    var parent: Int?
+    var text: String?
+    var message: String?
 }

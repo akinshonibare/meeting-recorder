@@ -1,0 +1,364 @@
+"""Assist: suggested answers while the meeting is happening, from what is said or what is on screen.
+
+Voice: it follows the live transcript. When someone on the call seems to ask Me something, the
+AI first judges, from the whole conversation and the brief, whether Me is really expected to
+answer (not small talk, not a rhetorical question, not one already answered). Only then does it
+suggest an answer.
+
+Screen: on request (the app's "answer what's on screen") it takes a picture of the screen right
+now, without the app's own windows, and answers the question or task shown there: a coding
+problem, a question in the chat, a form. It can also look at each new screen by itself.
+
+Answers come from:
+  - the conversation so far,
+  - Me's notes: the files in the assist folder (~/Library/Application Support/meeting-recorder/
+    assist/: a CV, product FAQs, prices, an intake sheet…) and a brief typed for this meeting,
+  - the web, only when turned on (slower).
+They fit the question: a sentence for a quick fact, a developed answer Me can talk through for an
+open or technical one. Any answer can be expanded. Answers stream to the app (events.assist) as
+they are written, and are kept in <meeting>/assist.json.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from . import engines, events, paths, settings, words
+from .live import Line
+
+NOTES_DIR = paths.DATA_DIR / "assist"
+INLINE_LIMIT = 80_000  # characters of notes put straight into the prompt; past that, Claude reads files
+TEXT_TYPES = {".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".html", ".rtf"}
+RECENT = 240.0  # seconds of conversation given as context
+SETTLE = 0.8  # after a question, wait this long in case the speaker keeps going
+SCREEN_GAP = 20.0  # looking at new screens by itself: at most once per this many seconds
+
+NOTES_README = """Put anything here that Assist should know when it suggests answers during a meeting:
+your CV, notes about your work or business, product FAQs, prices, an intake form with your answers,
+code snippets. Plain text and Markdown work best; PDFs and other files are read when needed.
+"""
+
+SYSTEM = """You help "Me" (the person using this app) during a live meeting by suggesting what to say.
+Me reads your answer mid-conversation, so make it easy to pick up at a glance and then talk through.
+
+How to answer:
+- Fit the length to the question. A quick factual question gets a sentence or two. An open or technical
+  question (explain, walk me through, tell me about, why, how would you, design, compare) gets one
+  developed answer Me can talk through: a clear first sentence that answers it, then the explanation in
+  a few short paragraphs or numbered steps that build on each other. One coherent answer, not a list of
+  alternatives or disconnected fragments.
+- Write it the way Me would say it: first person where it fits, plain spoken English.
+- Programming: the idea in a sentence, the steps, a short code block (the language they asked for, else
+  Python), time and space complexity, and one trade-off or edge case worth mentioning.
+- Facts about Me, Me's work or business (background, prices, availability, policies): only from Me's
+  notes and the conversation. If they don't say, write "Not in your notes" and suggest an honest way to
+  answer. Never invent personal facts, numbers or promises.
+- Use Markdown sparingly: **bold** for the key phrase, code blocks for code. No headings, no preamble,
+  no "Great question".{web}{skip}"""
+
+VOICE_SKIP = """
+
+First decide whether to answer at all. Answer only if all of these hold:
+1. Someone else in the call has just asked Me something, or given Me a task, that Me is now expected to
+   respond to (look at the last few lines of the conversation).
+2. It makes sense in this conversation and fits what the meeting is about (see the brief). Not small
+   talk, a filler or rhetorical question ("right?", "you know?", "how are you?"), a question meant for
+   someone else, or something read out or quoted.
+3. Me hasn't already answered it, and it isn't one listed under ALREADY SUGGESTED.
+4. A suggestion would help: it needs knowledge, facts from Me's notes, or a thought-through answer,
+   not a yes/no Me obviously knows.
+If any of these fails, reply exactly SKIP and nothing else."""
+
+SCREEN_SKIP = """
+
+First decide whether to answer at all. Answer only if the screen shows a question, task or form that
+Me is working on and that fits this meeting, and it isn't one listed under ALREADY SUGGESTED. Otherwise
+reply exactly SKIP and nothing else."""
+
+WEB_RULE = """
+- You may search the web, but only when the question needs current or outside facts; keep it quick."""
+
+SCREEN_PROMPT = (
+    "Look at {shot}: Me's screen right now (this app's own windows are left out). Find the question, "
+    "task or form Me is dealing with there (a coding problem, a question in a chat or document, an "
+    "intake form…); if there are several, the one the conversation is about, else the most prominent. "
+    "Start with one line: **On screen:** what is being asked, in a few words. Then answer it as above. "
+    "If the screen shows nothing to answer, say so in one line and stop there."
+)
+
+QUESTION_START = re.compile(
+    r"^(so,? |and |okay,? |ok,? |alright,? |now,? |then,? )*"
+    r"(who|what|when|where|why|how|which|whose|is|are|was|were|do|does|did|can|could|would|will|"
+    r"should|have|has|may|tell me|walk me|explain|describe|talk me|give me|show me|write|implement|"
+    r"design|define|name|let's say|suppose|imagine)\b",
+    re.I,
+)
+FILLER = re.compile(r"^(right|you know|okay|ok|yeah|yes|no|really|isn't it|don't you think|how are you)\W*$", re.I)
+
+
+def looks_like_question(text: str) -> bool:
+    """A cheap first look: could this be worth asking the AI about? The AI makes the real call."""
+    t = text.strip()
+    if len(t.split()) < 3 or FILLER.match(t):
+        return False
+    return "?" in t or bool(QUESTION_START.match(t))
+
+
+def notes_folder() -> Path:
+    folder = Path(settings.get("assist_dir") or NOTES_DIR).expanduser()
+    if not folder.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "README.txt").write_text(NOTES_README)
+    return folder
+
+
+def load_notes(folder: Path) -> tuple[str, list[str]]:
+    """(text put straight into the prompt, other files Claude may open, as absolute paths)."""
+    inline, others, used = [], [], 0
+    for p in sorted(folder.rglob("*")):
+        if not p.is_file() or p.name.startswith(".") or p.name == "README.txt":
+            continue
+        if p.suffix.lower() in TEXT_TYPES:
+            text = p.read_text(errors="replace").strip()
+            if used + len(text) <= INLINE_LIMIT:
+                inline.append(f"=== {p.relative_to(folder)} ===\n{text}")
+                used += len(text)
+                continue
+        others.append(str(p))
+    return "\n\n".join(inline), others
+
+
+@dataclass
+class Answer:
+    id: int
+    trigger: str  # auto | answer | ask | screen | screen-auto | expand
+    question: str
+    text: str = ""
+    status: str = "thinking"  # thinking | answering | done | skipped | error
+    shot: str | None = None  # the screen picture it answered, for screen answers
+    parent: int | None = None  # for expand: the answer it expands
+    at: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%S"))
+
+
+class Assistant:
+    def __init__(self, meeting: Path, *, notes: Path | None = None, brief: str = "", auto: bool = True,
+                 web: bool = False, screen_auto: bool = False, model: str | None = None,
+                 grab_screen: Callable[[], str | None] | None = None):
+        self.meeting = meeting  # assist.json goes here; screen pictures are in its shots/
+        self.notes = notes or notes_folder()
+        self.brief = brief
+        self.auto = auto
+        self.web = web
+        self.screen_auto = screen_auto
+        self.model = model or settings.get("assist_model", "sonnet")
+        self.grab_screen = grab_screen
+        self.lines: list[Line] = []
+        self.answers: list[Answer] = []
+        self._jobs: queue.Queue = queue.Queue()
+        self._timer: threading.Timer | None = None
+        self._lock = threading.Lock()
+        self._busy = False
+        self._last_screen = 0.0
+        self._ids = 0
+        self._thread = threading.Thread(target=self._work, daemon=True)
+        self._thread.start()
+
+    # ---------------------------------------------------------------- input
+
+    def on_line(self, line: Line) -> None:
+        if not line.final:
+            return
+        with self._lock:
+            self.lines.append(line)
+            # Lines from Me don't cancel a pending answer: the mic often catches a stray word, and
+            # the AI is told to skip a question Me has already answered.
+            if not self.auto or line.speaker == "Me":
+                return
+            if self._timer:  # the speaker kept going: wait for them to finish
+                self._timer.cancel()
+                self._timer = None
+            if looks_like_question(line.text) or self._recent_question(line.start):
+                self._timer = threading.Timer(SETTLE, self._jobs.put, args=(("auto", None),))
+                self._timer.daemon = True
+                self._timer.start()
+
+    def _recent_question(self, now: float) -> bool:
+        """A question a moment ago, with this line still part of the same turn."""
+        recent = [l for l in self.lines[-4:-1] if l.speaker != "Me" and now - l.end < 4]
+        return any(looks_like_question(l.text) for l in recent)
+
+    def on_shot(self, shot: str) -> None:
+        """The screen settled on something new (shots/NNNNN.jpg)."""
+        if self.screen_auto and not self._busy and time.time() - self._last_screen >= SCREEN_GAP:
+            self._last_screen = time.time()
+            self._jobs.put(("screen-auto", shot))
+
+    def command(self, cmd: dict) -> None:
+        """A command from the app (see events.py)."""
+        kind = cmd.get("cmd")
+        if kind == "answer":
+            self._jobs.put(("answer", None))
+        elif kind == "screen":
+            self._jobs.put(("screen", None))
+        elif kind == "ask" and str(cmd.get("text", "")).strip():
+            self._jobs.put(("ask", str(cmd["text"]).strip()))
+        elif kind == "expand" and isinstance(cmd.get("id"), int):
+            self._jobs.put(("expand", cmd["id"]))
+        elif kind == "brief":
+            self.brief = str(cmd.get("text", ""))
+        elif kind == "auto":
+            self.auto = bool(cmd.get("on"))
+        elif kind == "web":
+            self.web = bool(cmd.get("on"))
+        elif kind == "screen_auto":
+            self.screen_auto = bool(cmd.get("on"))
+
+    def close(self, wait: float = 60) -> None:
+        """Lets the answer in progress finish (up to `wait` seconds), then stops."""
+        if self._timer:
+            self._timer.cancel()
+        self._jobs.put(None)
+        self._thread.join(timeout=wait)
+
+    # ---------------------------------------------------------------- answering
+
+    def _work(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            # Automatic triggers that piled up while busy: only the newest of each kind matters.
+            if job[0] in ("auto", "screen-auto") and any(j and j[0] == job[0] for j in list(self._jobs.queue)):
+                continue
+            self._busy = True
+            try:
+                self._answer(*job)
+            except Exception as e:  # never take the recording down
+                events.human(f"! assist: {e}")
+            finally:
+                self._busy = False
+
+    def _conversation(self) -> str:
+        with self._lock:
+            lines = list(self.lines)
+        if not lines:
+            return "(nothing said yet)"
+        last = lines[-1].end
+        recent = [l for l in lines if l.end >= last - RECENT] or lines[-6:]
+        from .pipeline import stamp
+
+        return "\n".join(f"[{stamp(l.start)}] {l.speaker}: {l.text}" for l in recent)
+
+    def _latest_question(self) -> str:
+        with self._lock:
+            lines = [l for l in self.lines[-8:] if l.speaker != "Me"]
+        if not lines:
+            return ""
+        turn = [lines[-1]]
+        for l in reversed(lines[:-1]):
+            if turn[0].start - l.end > 4:
+                break
+            turn.insert(0, l)
+        return " ".join(l.text for l in turn)
+
+    def _answer(self, trigger: str, arg) -> None:
+        shot = parent = None
+        if trigger in ("auto", "answer"):
+            question = self._latest_question()
+            if not question:
+                events.assist({"kind": "notice", "text": "Nothing has been asked yet."})
+                return
+        elif trigger == "ask":
+            question = arg
+        elif trigger == "expand":
+            parent = next((a for a in self.answers if a.id == arg), None)
+            if not parent:
+                return
+            question, shot = parent.question, parent.shot
+        else:  # screen, screen-auto
+            shot = arg or (self.grab_screen() if self.grab_screen else None)
+            if not shot:
+                events.assist({"kind": "notice", "text": "Couldn't take a picture of the screen."})
+                return
+            question = "What's on your screen"
+
+        self._ids += 1
+        answer = Answer(id=self._ids, trigger=trigger, question=question, shot=shot,
+                        parent=parent.id if parent else None)
+        self.answers.append(answer)
+        events.assist({"kind": "question", "id": answer.id, "trigger": trigger, "question": question,
+                       "shot": shot, "parent": answer.parent})
+
+        notes, files = load_notes(self.notes)
+        skip = VOICE_SKIP if trigger == "auto" else SCREEN_SKIP if trigger == "screen-auto" else ""
+        system = SYSTEM.format(web=WEB_RULE if self.web else "", skip=skip)
+        spellings = words.spellings()
+        if spellings:
+            system += "\n\nCorrect spellings of names and terms: " + ", ".join(spellings) + "."
+        if files:
+            system += ("\n\nMore of Me's notes are files you can open with the Read tool when they may "
+                       "help: " + ", ".join(files))
+        done = [a for a in self.answers if a.status == "done"][-6:]
+        context = (
+            "ME'S NOTES\n\n" + (notes or "(none)")
+            + ("\n\nBRIEF FOR THIS MEETING\n\n" + self.brief if self.brief.strip() else "")
+            + "\n\nTHE CONVERSATION SO FAR (live transcript, may have mistakes)\n\n" + self._conversation()
+            + ("\n\nALREADY SUGGESTED\n\n" + "\n".join(f"- {a.question}" for a in done) if done else "")
+        )
+        if trigger == "ask":
+            prompt = f"Me asks you: {question}"
+        elif trigger == "answer":
+            prompt = f"Suggest what Me could say to the latest question: {question}"
+        elif trigger == "auto":
+            prompt = "Suggest what Me could say now, or SKIP."
+        elif trigger == "expand":
+            prompt = (f"Me wants more on this. The question: {question}\n\nYour earlier suggestion:\n"
+                      f"{parent.text}\n\nGive the fuller version Me can talk through: go deeper on the "
+                      "reasoning, add a concrete example, and the follow-up questions they might ask, "
+                      "with short answers.")
+            if shot:
+                prompt += f" The screen it was about is {shot}."
+        else:
+            prompt = SCREEN_PROMPT.format(shot=shot) + (" Or SKIP." if trigger == "screen-auto" else "")
+
+        tools = (["Read"] if files or shot else []) + (["WebSearch", "WebFetch"] if self.web else [])
+        try:
+            for piece in engines.notes_writer().stream(system=system, prompt=prompt, context=context,
+                                                       folder=self.meeting, also=[self.notes],
+                                                       tools=tools, model=self.model):
+                answer.text += piece
+                if answer.status == "thinking":
+                    start = answer.text.lstrip()
+                    if not start or (skip and len(start) < 5 and "SKIP".startswith(start)):
+                        continue  # may be the start of SKIP: hold it back until it can't be
+                    answer.status = "answering"
+                    piece = start  # everything held back so far
+                events.assist({"kind": "delta", "id": answer.id, "text": piece})
+        except engines.EngineError as e:
+            answer.status = "error"
+            events.assist({"kind": "error", "id": answer.id, "message": str(e)[:300]})
+            self._save()
+            return
+
+        if skip and answer.text.strip().rstrip(".").upper() == "SKIP":
+            answer.status = "skipped"
+            self.answers.remove(answer)
+            events.assist({"kind": "skip", "id": answer.id})
+            return
+        answer.text = answer.text.strip()
+        answer.status = "done"
+        events.assist({"kind": "done", "id": answer.id})
+        if not events.app_mode():
+            events.human(f"\n💬 {question}\n{answer.text}\n")
+        self._save()
+
+    def _save(self) -> None:
+        kept = [asdict(a) for a in self.answers if a.status in ("done", "error")]
+        (self.meeting / "assist.json").write_text(json.dumps(kept, indent=1) + "\n")

@@ -165,10 +165,14 @@ def process(d: Path, *, room: bool | None = None, speakers: int | None = None, s
     def progress(label):
         def cb(done, total):
             pct = 100 * done // max(total, 1)
+            if pct - cb.last < 5 and done < total:
+                return  # every 5% is plenty
+            cb.last = pct
             if events.app_mode():
                 events.update(VOICES, f"{pct}%")
             else:  # one line that updates in place
                 events.human(f"\r• separating speakers ({label}) {pct}%", end="\n" if done >= total else "")
+        cb.last = -100
         return cb
 
     # 2. Words and who said them.

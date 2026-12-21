@@ -15,7 +15,7 @@ table at the bottom of this file. Nothing else in the app needs to change.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Protocol
 
@@ -70,6 +70,13 @@ class NotesWriter(Protocol):
                  files: list[str], model: str | None = None) -> str:
         """Reply to `prompt`, given `context` (transcript, notes) and instructions in `system`.
         `files` are paths inside `folder` (screenshots) it may open. Raises EngineError."""
+        ...
+
+    def stream(self, *, system: str, prompt: str, context: str, folder: Path,
+               tools: list[str], model: str | None = None, also: list[Path] = ()) -> Iterator[str]:
+        """Like complete(), but yields the reply in pieces as it is written (for live answers).
+        `tools` it may use, by Claude Code name: "Read", "WebSearch"… It works in `folder` and may
+        also read files in the folders in `also`. Raises EngineError."""
         ...
 
 

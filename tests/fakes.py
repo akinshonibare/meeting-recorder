@@ -51,3 +51,10 @@ class FakeWriter:
     def complete(self, *, system, prompt, context, folder: Path, files, model=None):
         self.calls.append(dict(system=system, prompt=prompt, context=context, folder=folder, files=files, model=model))
         return self.reply
+
+    def stream(self, *, system, prompt, context, folder: Path, tools, model=None, also=()):
+        self.calls.append(dict(system=system, prompt=prompt, context=context, folder=folder, tools=tools,
+                               model=model, also=list(also)))
+        reply = self.reply(prompt) if callable(self.reply) else self.reply
+        for i in range(0, len(reply), 3):  # in small pieces, like the real thing
+            yield reply[i:i + 3]

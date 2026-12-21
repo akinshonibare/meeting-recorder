@@ -8,6 +8,7 @@ struct MenuPanel: View {
     @Bindable var engine: Engine
     let library: Library
     let viewer: ViewerWindow
+    let assistPanel: AssistPanel
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -60,6 +61,8 @@ struct MenuPanel: View {
             }
             .toggleStyle(.checkbox)
             .font(.callout)
+
+            assistOption
 
             Button { engine.startRecording() } label: {
                 HStack {
@@ -127,6 +130,12 @@ struct MenuPanel: View {
                     }
                 }
             }
+            if engine.assisting {
+                Button { assistPanel.show() } label: {
+                    Label("Show Assist", systemImage: "sparkles").frame(maxWidth: .infinity)
+                }
+                .help("Suggested answers. ⌃⌥⌘A answers what was just asked, ⌃⌥⌘S what's on screen, ⌃⌥⌘H shows or hides it")
+            }
             HStack(spacing: 8) {
                 Button { engine.markMoment() } label: {
                     Label(engine.marks.isEmpty ? "Mark moment" : "Mark (\(engine.marks.count))", systemImage: "star")
@@ -141,6 +150,37 @@ struct MenuPanel: View {
                 .controlSize(.large)
             }
         }
+    }
+
+    /// Assist is a feature you turn on: off, nothing extra runs during a meeting.
+    private var assistOption: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $engine.assistEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Label("Assist: suggested answers", systemImage: "sparkles")
+                    Text("To questions you're asked, or what's on your screen")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.checkbox)
+            .font(.callout)
+            if engine.assistEnabled {
+                TextField("What's it about? Helps Assist (optional)", text: $engine.brief, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout)
+                HStack {
+                    Button("My notes for Assist…") { engine.openAssistNotes() }
+                        .help("Files Assist answers from: your CV, FAQs, prices, an intake sheet…")
+                    Spacer()
+                    Text("⌃⌥⌘A · ⌃⌥⌘S").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .help("⌃⌥⌘A answers what was just asked, ⌃⌥⌘S what's on screen")
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(engine.assistEnabled ? 0.6 : 0.3), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var processing: some View {
